@@ -244,6 +244,45 @@ impl StageInPrio {
         }
     }
 
+    /// Attempts to append `msg` to the currently booked non-empty batch if its
+    /// congestion control matches.
+    ///
+    /// Returns:
+    /// - `Some(true)` if the message was appended and the batch was committed (needs notify)
+    /// - `Some(false)` if the message was appended and remains booked
+    /// - `None` if no matching non-empty batch is booked or `msg` does not fit
+    #[inline(always)]
+    fn try_append(
+        &mut self,
+        msg: &Bytes,
+        config: &PushConfig,
+        backoff: &AtomicBackoff,
+        flush: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let first_write_us = self.first_write_us;
+        let mut batch = self.ringbuf_inout_w.peek()?;
+        if batch.is_empty() || batch.qos.congestion_control() != config.qos.congestion_control() {
+            return None;
+        }
+
+        let codec = ThuboCodec::new();
+        let mut writer = batch.frame.writer();
+        let mark = writer.mark();
+        if codec.write(&mut writer, msg).is_err() {
+            writer.rewind(mark);
+            return None;
+        }
+
+        if config.qos.express() || flush() {
+            backoff.clear();
+            batch.commit();
+            Some(true)
+        } else {
+            backoff.update(first_write_us, batch.frame_payload_len());
+            Some(false)
+        }
+    }
+
     async fn push(
         &mut self,
         msg: &Bytes,
@@ -259,8 +298,14 @@ impl StageInPrio {
 
         // Drop flags for fragments
         let mut drop_flag: Option<Arc<AtomicBool>> = None;
-        // Whether this push booked a brand-new batch (needs a wakeup if writer is sleeping).
-        let mut booked_new = false;
+
+        // === STEP 1: Append to existing frame (optimization) ===
+        if let Some(committed) = self.try_append(msg, config, backoff, &flush) {
+            if committed {
+                notify()?;
+            }
+            return Ok(false);
+        }
 
         /// Macro to acquire a batch for serialization.
         ///
@@ -284,10 +329,6 @@ impl StageInPrio {
                         backoff.update(first_write_us, 0);
                         batch.qos = config.qos;
                         batch.drop = drop_flag.clone();
-                        #[allow(unused_assignments)]
-                        {
-                            booked_new = true;
-                        }
                         break self
                             .ringbuf_inout_w
                             .book(batch)
@@ -334,46 +375,15 @@ impl StageInPrio {
             };
         }
 
-        macro_rules! return_notify {
-            () => {{
-                if express || flush() {
-                    move_batch!();
-                    return Ok(false);
-                } else {
-                    backoff.update(self.first_write_us, batch.frame_payload_len());
-                    return Ok(booked_new);
-                }
-            }};
+        // If a non-empty batch was booked, `try_append` above already determined it is
+        // full or has a different congestion control — flush it and acquire a fresh one.
+        if !batch.is_empty() {
+            move_batch!();
+            batch = batch_or_return!();
         }
 
         // Initialize the codec for serialization
         let codec = ThuboCodec::new();
-
-        // === STEP 1: Append to existing frame (optimization) ===
-        {
-            // Optimization: If the current batch has a frame with matching congestion control,
-            // we can append this message directly without creating a new frame header. This
-            // reduces overhead and improves batching efficiency.
-            if !batch.is_empty() {
-                if batch.qos.congestion_control() == congestion_control {
-                    // Congestion control matches - try to append message to existing frame
-                    let mut writer = batch.frame.writer();
-                    let mark = writer.mark();
-                    let mut encode = || codec.write(&mut writer, msg);
-                    match encode() {
-                        Ok(()) => return_notify!(),
-                        Err(_) => {
-                            // Batch is full, rewind the write attempt
-                            writer.rewind(mark);
-                        }
-                    }
-                }
-
-                // Batch is full or congestion control differs - flush it and get a fresh batch
-                move_batch!();
-                batch = batch_or_return!();
-            }
-        }
 
         // === STEP 2: Create new frame on fresh batch ===
         //
@@ -403,7 +413,15 @@ impl StageInPrio {
                 Ok::<(), DidntWrite>(())
             };
             match encode() {
-                Ok(()) => return_notify!(),
+                Ok(()) => {
+                    if express || flush() {
+                        move_batch!();
+                        return Ok(false);
+                    } else {
+                        backoff.update(self.first_write_us, batch.frame_payload_len());
+                        return Ok(true);
+                    }
+                }
                 Err(_) => {
                     // Even a fresh batch can't hold this message - it must be fragmented
                     writer.rewind(mark);
@@ -533,40 +551,17 @@ impl StageIn {
     fn try_push_fast(&self, msg: &Bytes, config: &PushConfig) -> Option<Result<(), SendError>> {
         let p = config.qos.priority();
         let mut queue = self.priorities[p].try_lock()?;
-        let congestion_control = config.qos.congestion_control();
-        let express = config.qos.express();
+        let committed = queue.try_append(msg, config, &self.backoff[p], || {
+            let f = status::flush(p);
+            self.status.any(f) && status::any(self.status.unset(f), f)
+        })?;
+        drop(queue);
 
-        let first_write_us = queue.first_write_us;
-        let mut batch = queue.ringbuf_inout_w.peek()?;
-        if batch.is_empty() || batch.qos.congestion_control() != congestion_control {
-            return None;
-        }
-
-        let codec = ThuboCodec::new();
-        let mut writer = batch.frame.writer();
-        let mark = writer.mark();
-        if codec.write(&mut writer, msg).is_err() {
-            writer.rewind(mark);
-            return None;
-        }
-
-        let f = status::flush(p);
-        let should_flush = express || (self.status.any(f) && status::any(self.status.unset(f), f));
-        if should_flush {
-            self.backoff[p].clear();
-            batch.commit();
-            drop(queue);
+        if committed {
             if !self.status.any(status::BACKOFF) && self.can_pull.notify().is_err() {
                 return Some(Err(SendError::Closed));
             }
-            return Some(Ok(()));
-        }
-
-        let payload_len = batch.frame_payload_len();
-        self.backoff[p].update(first_write_us, payload_len);
-        drop(queue);
-
-        if self.can_pull.is_closed() {
+        } else if self.can_pull.is_closed() {
             return Some(Err(SendError::Closed));
         }
         Some(Ok(()))

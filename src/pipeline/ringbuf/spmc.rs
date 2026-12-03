@@ -10,17 +10,17 @@ pub(crate) fn ringbuffer_spmc<T>(
     let readers: [RingBufferReaderSPMC<T>; Priority::NUM] = Priority::ALL
         .into_iter()
         .map(|priority| RingBufferReaderSPMC {
-            inner: RingBufferReader::new(rb.clone()),
+            inner: RingBufferReader::new(rb.clone(), update::m),
             priority,
         })
         .collect::<Vec<RingBufferReaderSPMC<T>>>()
         .try_into()
         .unwrap_or_else(|_| panic!("Priorities num do not match"));
-    (RingBufferWriterSPMC(RingBufferWriter::new(rb)), readers)
+    (RingBufferWriterSPMC(RingBufferWriter::new(rb, update::s)), readers)
 }
 
 #[repr(transparent)]
-pub(crate) struct RingBufferWriterSPMC<T>(RingBufferWriter<T, update::Single>);
+pub(crate) struct RingBufferWriterSPMC<T>(RingBufferWriter<T>);
 
 impl<T> RingBufferWriterSPMC<T> {
     pub(crate) fn push(&mut self, p: Priority, t: T) -> Option<T> {
@@ -29,7 +29,7 @@ impl<T> RingBufferWriterSPMC<T> {
 }
 
 pub(crate) struct RingBufferReaderSPMC<T> {
-    inner: RingBufferReader<T, update::Multi>,
+    inner: RingBufferReader<T>,
     priority: Priority,
 }
 

@@ -10,11 +10,10 @@ const UNLOCKED: u8 = 0;
 const LOCKED: u8 = 1;
 const CONTENDED: u8 = 2;
 
-/// A lightweight async mutex optimized for the uncontended fast path.
+/// A lightweight, cancellation-safe async mutex optimized for the uncontended fast path.
 ///
-/// Unlike `async_mutex::Mutex`, uncontended unlock performs a single
-/// `compare_exchange(LOCKED, UNLOCKED, Release, Relaxed)` without a `SeqCst`
-/// hardware fence or touching the `event_listener` state.
+/// Uncontended unlock performs a single `compare_exchange(LOCKED, UNLOCKED, Release, Relaxed)`
+/// without a `SeqCst` hardware fence or touching `event_listener` state.
 pub(crate) struct FastMutex<T> {
     state: AtomicU8,
     event: Event,
@@ -54,7 +53,7 @@ impl<T> FastMutex<T> {
                 return guard;
             }
             let listener = self.event.listen();
-            // Mark contended so the current holder wakes us on unlock.
+            // Mark contended so the current holder wakes waiters on unlock.
             match self
                 .state
                 .compare_exchange(LOCKED, CONTENDED, Ordering::Acquire, Ordering::Acquire)
@@ -81,7 +80,8 @@ impl<T> FastMutex<T> {
     #[cold]
     fn unlock_contended(&self) {
         self.state.store(UNLOCKED, Ordering::Release);
-        self.event.notify(1);
+        // Wake all listeners so cancelling/dropping a woken waiter can never lose a wakeup.
+        self.event.notify(usize::MAX);
     }
 }
 
@@ -118,5 +118,39 @@ impl<T> Drop for FastMutexGuard<'_, T> {
         {
             self.mutex.unlock_contended();
         }
+    }
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use super::FastMutex;
+
+    #[tokio::test]
+    async fn cancellation_does_not_lose_wakeup() {
+        let mutex = Arc::new(FastMutex::new(0usize));
+        let guard = mutex.lock().await;
+
+        let m1 = mutex.clone();
+        let t1 = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_millis(10), m1.lock()).await;
+        });
+
+        let m2 = mutex.clone();
+        let t2 = tokio::spawn(async move {
+            let mut g = m2.lock().await;
+            *g += 1;
+        });
+
+        // Wait until t1 has timed out and been cancelled while t2 is still waiting.
+        t1.await.unwrap();
+        drop(guard);
+
+        tokio::time::timeout(Duration::from_secs(1), t2)
+            .await
+            .expect("t2 must be woken despite t1 cancellation")
+            .unwrap();
+        assert_eq!(*mutex.lock().await, 1);
     }
 }

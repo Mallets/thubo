@@ -6,13 +6,13 @@ use crate::protocol::Priority;
 pub(crate) fn ringbuffer_spsc<T>(capacity: usize) -> (RingBufferWriterSPSC<T>, RingBufferReaderSPSC<T>) {
     let rb = Arc::new(RingBuffer::new(capacity));
     (
-        RingBufferWriterSPSC(RingBufferWriter::new(rb.clone())),
-        RingBufferReaderSPSC(RingBufferReader::new(rb)),
+        RingBufferWriterSPSC(RingBufferWriter::new(rb.clone(), update::s)),
+        RingBufferReaderSPSC(RingBufferReader::new(rb, update::s)),
     )
 }
 
 #[repr(transparent)]
-pub(crate) struct RingBufferWriterSPSC<T>(RingBufferWriter<T, update::Single>);
+pub(crate) struct RingBufferWriterSPSC<T>(RingBufferWriter<T>);
 
 impl<T> RingBufferWriterSPSC<T> {
     pub(crate) fn push(&mut self, p: Priority, t: T) -> Option<T> {
@@ -21,7 +21,7 @@ impl<T> RingBufferWriterSPSC<T> {
 }
 
 #[repr(transparent)]
-pub(crate) struct RingBufferReaderSPSC<T>(RingBufferReader<T, update::Single>);
+pub(crate) struct RingBufferReaderSPSC<T>(RingBufferReader<T>);
 
 impl<T> RingBufferReaderSPSC<T> {
     pub(crate) fn pull(&mut self) -> Option<T> {

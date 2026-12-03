@@ -663,154 +663,144 @@ impl Drop for PoolBuf {
     }
 }
 
-/// Reads directly into the uninitialized spare capacity of `buf`, avoiding
-/// zero-initialization before the kernel overwrites the bytes.
-async fn read_into_uninit<R>(reader: &mut R, buf: &mut Vec<u8>) -> std::io::Result<usize>
-where
-    R: AsyncReadExt + Unpin,
-{
-    let old_len = buf.len();
-    let n = poll_fn(|cx| {
-        let mut read_buf = ReadBuf::uninit(buf.spare_capacity_mut());
-        match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
-            Poll::Pending => Poll::Pending,
-        }
-    })
-    .await?;
-    // SAFETY: `poll_read` initialized `n` bytes starting at `old_len`.
-    unsafe {
-        buf.set_len(old_len + n);
-    }
-    Ok(n)
+/// Encapsulates buffered uninitialized network reads and `[u16 len][payload]` framing.
+struct BatchReader<R> {
+    reader: R,
+    pool: Arc<SlabPool>,
+    buf: Vec<u8>,
+    ranges: Vec<(usize, usize)>,
 }
 
-async fn read_task<R>(
-    mut sender: PipelineRxIn,
-    mut reader: R,
-    inner: Arc<ReceiverTaskInner>,
-    token: CancellationToken,
-) -> R
+impl<R: AsyncReadExt + Unpin> BatchReader<R> {
+    const LEN_SIZE: usize = std::mem::size_of::<BatchSize>();
+
+    fn new(reader: R) -> Self {
+        let pool = SlabPool::new();
+        let buf = pool.take();
+        Self {
+            reader,
+            pool,
+            buf,
+            ranges: Vec::with_capacity(16),
+        }
+    }
+
+    fn into_inner(self) -> R {
+        self.reader
+    }
+
+    /// Reads from the stream until at least one complete batch is available (or EOF),
+    /// appending parsed batch [`Chunk`]s into `out` and returning total payload bytes.
+    async fn read_batches(&mut self, out: &mut Vec<Chunk>) -> std::io::Result<usize> {
+        loop {
+            let old_len = self.buf.len();
+            let n = poll_fn(|cx| {
+                let mut read_buf = ReadBuf::uninit(self.buf.spare_capacity_mut());
+                match Pin::new(&mut self.reader).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                    Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                    Poll::Pending => Poll::Pending,
+                }
+            })
+            .await?;
+            if n == 0 {
+                return Ok(0);
+            }
+            // SAFETY: `poll_read` initialized `n` bytes starting at `old_len`.
+            unsafe {
+                self.buf.set_len(old_len + n);
+            }
+
+            self.ranges.clear();
+            let mut pos = 0;
+            let filled = self.buf.len();
+            let mut total_bytes = 0usize;
+            while filled - pos >= Self::LEN_SIZE {
+                let len = BatchSize::from_le_bytes([self.buf[pos], self.buf[pos + 1]]) as usize;
+                if len == 0 {
+                    pos += Self::LEN_SIZE; // Keep-alive / empty batch
+                    continue;
+                }
+                let end = pos + Self::LEN_SIZE + len;
+                if end > filled {
+                    break;
+                }
+                self.ranges.push((pos + Self::LEN_SIZE, end));
+                total_bytes += len;
+                pos = end;
+            }
+
+            let tail_len = filled - pos;
+            if self.ranges.is_empty() {
+                if pos > 0 {
+                    self.buf.copy_within(pos..filled, 0);
+                    self.buf.truncate(tail_len);
+                }
+                continue;
+            }
+
+            if total_bytes <= SMALL_READ_COPY_THRESHOLD {
+                // Sparse tiny reads: copy out so we don't pin a 256 KiB slab.
+                for &(start, end) in &self.ranges {
+                    out.push(Chunk::from(self.buf[start..end].to_vec()));
+                }
+                if tail_len > 0 {
+                    self.buf.copy_within(pos..filled, 0);
+                }
+                self.buf.truncate(tail_len);
+            } else {
+                // High-throughput zero-copy path: preserve any incomplete trailing batch
+                // in a recycled slab, then freeze `self.buf` into an immutable `Arc<PoolBuf>`.
+                let mut next_buf = self.pool.take();
+                if tail_len > 0 {
+                    next_buf.extend_from_slice(&self.buf[pos..filled]);
+                }
+                self.buf.truncate(pos);
+                let slab = std::mem::replace(&mut self.buf, next_buf);
+                let shared: Arc<dyn DynBuf> = Arc::new(PoolBuf {
+                    buf: slab,
+                    pool: self.pool.clone(),
+                });
+                for &(start, end) in &self.ranges {
+                    // SAFETY: `start <= end <= pos == slab.len()`, initialized by `poll_read`.
+                    out.push(unsafe { Chunk::new_unchecked(shared.clone(), start, end) });
+                }
+            }
+
+            return Ok(total_bytes);
+        }
+    }
+}
+
+async fn read_task<R>(mut sender: PipelineRxIn, reader: R, inner: Arc<ReceiverTaskInner>, token: CancellationToken) -> R
 where
     R: AsyncReadExt + Send + Sync + Unpin + 'static,
 {
-    const LEN_SIZE: usize = std::mem::size_of::<BatchSize>();
-    let pool = SlabPool::new();
-    let mut buf = pool.take();
-    // Reusable list of (start, end) byte ranges for complete batches parsed out of `buf`.
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(16);
+    let mut batch_reader = BatchReader::new(reader);
+    let mut batches: Vec<Chunk> = Vec::with_capacity(16);
 
-    // Main reception loop
     'outer: loop {
+        batches.clear();
         let read_timeout = inner.timeout_read.load(Ordering::Relaxed);
         let res = select! {
-            res = tokio::time::timeout(read_timeout, read_into_uninit(&mut reader, &mut buf)) => res,
+            res = tokio::time::timeout(read_timeout, batch_reader.read_batches(&mut batches)) => res,
             _ = token.cancelled() => break,
         };
-        match res {
+        let _total_bytes = match res {
             Ok(Ok(0)) => break,           // EOF - connection closed
             Ok(Err(_)) | Err(_) => break, // Network error or timeout
-            Ok(Ok(_)) => {}
-        }
+            Ok(Ok(n)) => n,
+        };
 
-        // Parse all complete `[u16 len][payload]` batches currently in `buf`.
-        ranges.clear();
-        let mut pos = 0;
-        let filled = buf.len();
-        let mut total_payload_bytes = 0usize;
-        while filled - pos >= LEN_SIZE {
-            let len = BatchSize::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-            if len == 0 {
-                pos += LEN_SIZE; // Keep-alive / empty batch
-                continue;
-            }
-            let end = pos + LEN_SIZE + len;
-            if end > filled {
-                break; // Incomplete batch - wait for more bytes
-            }
-            ranges.push((pos + LEN_SIZE, end));
-            total_payload_bytes += len;
-            pos = end;
-        }
-
-        if ranges.is_empty() {
-            // Only keep-alives or an incomplete batch so far.
-            if pos > 0 {
-                buf.copy_within(pos..filled, 0);
-                buf.truncate(filled - pos);
-            }
-            continue;
-        }
-
-        // Update statistics once per `read()`.
         #[cfg(feature = "stats")]
         {
-            inner.stats.batches_count.fetch_add(ranges.len(), Ordering::Relaxed);
-            inner
-                .stats
-                .bytes_count
-                .fetch_add(total_payload_bytes, Ordering::Relaxed);
+            inner.stats.batches_count.fetch_add(batches.len(), Ordering::Relaxed);
+            inner.stats.bytes_count.fetch_add(_total_bytes, Ordering::Relaxed);
         }
 
         let push_config = inner.push_config();
-        let tail_len = filled - pos;
-
-        if total_payload_bytes <= SMALL_READ_COPY_THRESHOLD {
-            // Sparse tiny reads: copy out so we don't pin a 256 KiB slab.
-            for &(start, end) in &ranges {
-                let small: Arc<dyn DynBuf> = Arc::new(buf[start..end].to_vec());
-                let chunk = unsafe { Chunk::new_unchecked(small, 0, end - start) };
-                match sender.push_deferred(Bytes::single(chunk), &push_config).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        #[cfg(feature = "stats")]
-                        inner.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => match e {
-                        SendError::InvalidSeqNum
-                        | SendError::InvalidFragId
-                        | SendError::CapacityLimit
-                        | SendError::Timeout => {
-                            #[cfg(feature = "stats")]
-                            inner.stats.dropped.fetch_add(1, Ordering::Relaxed);
-                        }
-                        SendError::DecodingFailed | SendError::ChannelClosed | SendError::InternalError => {
-                            break 'outer;
-                        }
-                    },
-                }
-            }
-            if sender.notify_recv().is_err() {
-                break 'outer;
-            }
-            if tail_len > 0 {
-                buf.copy_within(pos..filled, 0);
-            }
-            buf.truncate(tail_len);
-            continue;
-        }
-
-        // High-throughput zero-copy path: preserve any incomplete trailing batch in
-        // a fresh slab from the pool, then freeze `buf` into an immutable `Arc<PoolBuf>`.
-        let mut next_buf = pool.take();
-        if tail_len > 0 {
-            next_buf.extend_from_slice(&buf[pos..filled]);
-        }
-        buf.truncate(pos);
-        let slab = std::mem::replace(&mut buf, next_buf);
-        let shared: Arc<dyn DynBuf> = Arc::new(PoolBuf {
-            buf: slab,
-            pool: pool.clone(),
-        });
-
-        for &(start, end) in &ranges {
-            let chunk = unsafe {
-                // SAFETY: `start <= end <= pos == slab.len()`, and all bytes in `0..pos`
-                // were initialized by `read_into_uninit`.
-                Chunk::new_unchecked(shared.clone(), start, end)
-            };
-            match sender.push_deferred(Bytes::single(chunk), &push_config).await {
+        for chunk in batches.drain(..) {
+            match sender.push(Bytes::single(chunk), &push_config).await {
                 Ok(true) => {}
                 Ok(false) => {
                     #[cfg(feature = "stats")]
@@ -830,13 +820,9 @@ where
                 },
             }
         }
-        if sender.notify_recv().is_err() {
-            break 'outer;
-        }
     }
 
-    // Return the underlying reader
-    reader
+    batch_reader.into_inner()
 }
 
 /// Creates a new receiver for receiving messages from an async reader.

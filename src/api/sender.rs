@@ -639,44 +639,33 @@ where
 
     // Main transmission loop
     loop {
-        if token.is_cancelled() {
-            break;
-        }
-
-        // Fast path: if a ready batch is already queued, avoid setting up
-        // `select!` + `tokio::time::timeout(keep_alive, ...)` on every cycle.
-        let batch = match pipeline_out.try_pull() {
-            Some(batch) => batch,
-            None => {
-                // Wait for a batch to become available or keep-alive timeout to expire
-                let keep_alive = inner.keep_alive.load(Ordering::Relaxed);
-                let config = PullConfig {
-                    max_batch_age: inner.max_batch_age.load(Ordering::Relaxed),
-                };
-                let res = select! {
-                    // Try to pull a batch with keep-alive timeout
-                    res = tokio::time::timeout(keep_alive, pipeline_out.pull(&config)) => match res {
-                        Ok(batch) => batch,
-                        // Send a keep-alive (0 bytes to read)
-                        Err(_) => match writer.write_all(&BatchSize::MIN.to_le_bytes()).await {
-                            Ok(_) => continue,
-                            Err(_) => break,
-                        },
-                    },
-                    // Check if shutdown was requested
-                    _ = token.cancelled() => {
-                        break;
-                    }
-                };
-
-                // Handle the pull result
-                match res {
-                    // Batch is available - transmit it
-                    Some(batch) => batch,
-                    // Pipeline is closed - exit gracefully
-                    None => break,
-                }
+        // Wait for a batch to become available or keep-alive timeout to expire
+        let keep_alive = inner.keep_alive.load(Ordering::Relaxed);
+        let config = PullConfig {
+            max_batch_age: inner.max_batch_age.load(Ordering::Relaxed),
+        };
+        let res = select! {
+            // Try to pull a batch with keep-alive timeout
+            res = tokio::time::timeout(keep_alive, pipeline_out.pull(&config)) => match res {
+                Ok(batch) => batch,
+                // Send a keep-alive (0 bytes to read)
+                Err(_) => match writer.write_all(&BatchSize::MIN.to_le_bytes()).await {
+                    Ok(_) => continue,
+                    Err(_) => break,
+                },
+            },
+            // Check if shutdown was requested
+            _ = token.cancelled() => {
+                break;
             }
+        };
+
+        // Handle the pull result
+        let batch = match res {
+            // Batch is available - transmit it
+            Some(batch) => batch,
+            // Pipeline is closed - exit gracefully
+            None => break,
         };
 
         // Coalesce the batches that are already ready, without waiting for more
