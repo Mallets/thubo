@@ -13,6 +13,16 @@ where
 
     #[inline(always)]
     fn write(self, writer: &mut W, x: &Bytes) -> Self::Output {
+        if let Some(chunk) = x.as_single_chunk() {
+            let slice = chunk.as_slice();
+            let len = slice.len();
+            if writer.remaining() < self.w_len(len) + len {
+                return Err(DidntWrite);
+            }
+            self.write(&mut *writer, len)?;
+            return writer.write_exact(slice);
+        }
+
         let len = x.len();
         if writer.remaining() < self.w_len(len) + len {
             return Err(DidntWrite);
