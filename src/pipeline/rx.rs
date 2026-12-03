@@ -137,19 +137,26 @@ pub(crate) struct PipelineRxOut {
 }
 
 impl PipelineRxOut {
+    #[inline]
     pub(crate) async fn pull(&mut self, config: &PullConfig) -> Result<(Bytes, QoS), RecvError> {
-        loop {
-            // Try to pull a message from the priority queues (non-blocking)
-            if let Some((bytes, qos)) = self.try_pull() {
-                return Ok((bytes, qos));
-            }
+        if let Some((bytes, qos)) = self.try_pull() {
+            return Ok((bytes, qos));
+        }
+        self.pull_slow(config).await
+    }
 
+    #[cold]
+    #[inline(never)]
+    async fn pull_slow(&mut self, config: &PullConfig) -> Result<(Bytes, QoS), RecvError> {
+        loop {
             // No messages currently available - wait for notification from StageIn
             // that new data has arrived, with a timeout to detect stalled connections
             match tokio::time::timeout(config.timeout, self.can_recv.wait()).await {
                 Ok(Ok(())) => {
                     // Notified that new messages are available - retry pulling
-                    // (loop continues)
+                    if let Some((bytes, qos)) = self.try_pull() {
+                        return Ok((bytes, qos));
+                    }
                 }
                 Ok(Err(_)) => {
                     // Channel closed - sender dropped or connection lost

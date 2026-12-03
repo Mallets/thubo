@@ -11,8 +11,13 @@ where
 {
     type Output = Result<(), DidntWrite>;
 
+    #[inline(always)]
     fn write(self, writer: &mut W, x: &Bytes) -> Self::Output {
-        self.write(&mut *writer, x.len())?;
+        let len = x.len();
+        if writer.remaining() < self.w_len(len) + len {
+            return Err(DidntWrite);
+        }
+        self.write(&mut *writer, len)?;
         for s in x.chunks() {
             writer.write_chunk(s)?;
         }
@@ -26,6 +31,7 @@ where
 {
     type Error = DidntRead;
 
+    #[inline(always)]
     fn read(self, reader: &mut R) -> Result<Bytes, Self::Error> {
         let len: usize = self.read(&mut *reader)?;
         if len == 0 {

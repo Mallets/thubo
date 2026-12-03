@@ -14,12 +14,24 @@ use crate::protocol::Priority;
 pub(super) mod update {
     use super::{AtomicIdx, Idx, Ordering, Priority};
 
-    pub(crate) fn s(aidx: &AtomicIdx, _priority: Priority, idx: Idx) {
-        aidx.store(idx, Ordering::Release);
+    pub(crate) trait Strategy {
+        fn update(aidx: &AtomicIdx, priority: Priority, idx: Idx);
     }
 
-    pub(crate) fn m(aidx: &AtomicIdx, priority: Priority, idx: Idx) {
-        aidx.update(priority, idx, Ordering::Release, Ordering::Acquire);
+    pub(crate) struct Single;
+    impl Strategy for Single {
+        #[inline(always)]
+        fn update(aidx: &AtomicIdx, _priority: Priority, idx: Idx) {
+            aidx.store(idx, Ordering::Release);
+        }
+    }
+
+    pub(crate) struct Multi;
+    impl Strategy for Multi {
+        #[inline(always)]
+        fn update(aidx: &AtomicIdx, priority: Priority, idx: Idx) {
+            aidx.update(priority, idx, Ordering::Release, Ordering::Acquire);
+        }
     }
 }
 
@@ -37,7 +49,7 @@ mod flag {
 
 #[repr(transparent)]
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Idx(u64);
+pub(crate) struct Idx(u64);
 
 impl Idx {
     const MASK: u64 = 0xFFFF;
@@ -84,7 +96,7 @@ impl Idx {
 
 // -- atomic
 #[repr(transparent)]
-pub(super) struct AtomicIdx(AtomicU64);
+pub(crate) struct AtomicIdx(AtomicU64);
 
 impl AtomicIdx {
     const fn new() -> Self {
@@ -232,23 +244,23 @@ impl<T> Drop for RingBuffer<T> {
 }
 
 /// Writer handle of the ringbuffer.
-pub(super) struct RingBufferWriter<T> {
+pub(super) struct RingBufferWriter<T, U: update::Strategy> {
     inner: Arc<RingBuffer<T>>,
     cached_idx_r: Idx,
     local_idx_w: Idx,
-    update: fn(&AtomicIdx, Priority, Idx),
+    _update: core::marker::PhantomData<U>,
 }
 
-unsafe impl<T: Send> Send for RingBufferWriter<T> {}
-unsafe impl<T: Sync> Sync for RingBufferWriter<T> {}
+unsafe impl<T: Send, U: update::Strategy> Send for RingBufferWriter<T, U> {}
+unsafe impl<T: Sync, U: update::Strategy> Sync for RingBufferWriter<T, U> {}
 
-impl<T> RingBufferWriter<T> {
-    pub(super) fn new(inner: Arc<RingBuffer<T>>, update: fn(&AtomicIdx, Priority, Idx)) -> Self {
+impl<T, U: update::Strategy> RingBufferWriter<T, U> {
+    pub(super) fn new(inner: Arc<RingBuffer<T>>) -> Self {
         Self {
             inner,
             cached_idx_r: Idx::new(),
             local_idx_w: Idx::new(),
-            update,
+            _update: core::marker::PhantomData,
         }
     }
 
@@ -281,12 +293,12 @@ impl<T> RingBufferWriter<T> {
 
         // Let's increment the counter and let it grow indefinitely and potentially overflow resetting it to 0.
         self.local_idx_w.increment(p);
-        (self.update)(&self.inner.idx_w, p, self.local_idx_w);
+        U::update(&self.inner.idx_w, p, self.local_idx_w);
 
         None
     }
 
-    pub(super) fn book(&mut self, p: Priority, t: T) -> Result<WriterPeek<'_, T>, T> {
+    pub(super) fn book(&mut self, p: Priority, t: T) -> Result<WriterPeek<'_, T, U>, T> {
         let flag = flag::prio(p, flag::BOOKED);
         let is_booked = self.local_idx_w.any(flag);
         if is_booked {
@@ -313,7 +325,8 @@ impl<T> RingBufferWriter<T> {
         Ok(wp)
     }
 
-    pub(super) fn peek(&mut self, p: Priority) -> Option<WriterPeek<'_, T>> {
+    #[inline(always)]
+    pub(super) fn peek(&mut self, p: Priority) -> Option<WriterPeek<'_, T, U>> {
         let flag = flag::prio(p, flag::BOOKED);
         if self.local_idx_w.any(flag) {
             let wp = WriterPeek {
@@ -326,23 +339,25 @@ impl<T> RingBufferWriter<T> {
     }
 }
 
-pub(crate) struct WriterPeek<'a, T> {
-    writer: &'a mut RingBufferWriter<T>,
+pub(crate) struct WriterPeek<'a, T, U: update::Strategy = update::Multi> {
+    writer: &'a mut RingBufferWriter<T, U>,
     priority: Priority,
 }
 
-impl<T> WriterPeek<'_, T> {
+impl<T, U: update::Strategy> WriterPeek<'_, T, U> {
+    #[inline]
     pub(crate) fn commit(self) {
         let flag = flag::prio(self.priority, flag::BOOKED);
         self.writer.local_idx_w.unset(flag);
         self.writer.local_idx_w.increment(self.priority);
-        (self.writer.update)(&self.writer.inner.idx_w, self.priority, self.writer.local_idx_w);
+        U::update(&self.writer.inner.idx_w, self.priority, self.writer.local_idx_w);
     }
 }
 
-impl<T> Deref for WriterPeek<'_, T> {
+impl<T, U: update::Strategy> Deref for WriterPeek<'_, T, U> {
     type Target = T;
 
+    #[inline(always)]
     fn deref(&self) -> &Self::Target {
         unsafe {
             self.writer
@@ -353,7 +368,8 @@ impl<T> Deref for WriterPeek<'_, T> {
     }
 }
 
-impl<T> DerefMut for WriterPeek<'_, T> {
+impl<T, U: update::Strategy> DerefMut for WriterPeek<'_, T, U> {
+    #[inline(always)]
     fn deref_mut(&mut self) -> &mut Self::Target {
         unsafe {
             self.writer
@@ -365,23 +381,23 @@ impl<T> DerefMut for WriterPeek<'_, T> {
 }
 
 /// Reader handle of the ringbuffer.
-pub(super) struct RingBufferReader<T> {
+pub(super) struct RingBufferReader<T, U: update::Strategy> {
     inner: Arc<RingBuffer<T>>,
     local_idx_r: Idx,
     cached_idx_w: Idx,
-    update: fn(&AtomicIdx, Priority, Idx),
+    _update: core::marker::PhantomData<U>,
 }
 
-unsafe impl<T: Send> Send for RingBufferReader<T> {}
-unsafe impl<T: Sync> Sync for RingBufferReader<T> {}
+unsafe impl<T: Send, U: update::Strategy> Send for RingBufferReader<T, U> {}
+unsafe impl<T: Sync, U: update::Strategy> Sync for RingBufferReader<T, U> {}
 
-impl<T> RingBufferReader<T> {
-    pub(super) fn new(inner: Arc<RingBuffer<T>>, update: fn(&AtomicIdx, Priority, Idx)) -> Self {
+impl<T, U: update::Strategy> RingBufferReader<T, U> {
+    pub(super) fn new(inner: Arc<RingBuffer<T>>) -> Self {
         Self {
             inner,
             local_idx_r: Idx::new(),
             cached_idx_w: Idx::new(),
-            update,
+            _update: core::marker::PhantomData,
         }
     }
 
@@ -406,7 +422,7 @@ impl<T> RingBufferReader<T> {
             // Let's increment the counter and let it grow indefinitely
             // and potentially overflow resetting it to 0.
             self.local_idx_r.increment(p);
-            (self.update)(&self.inner.idx_r, p, self.local_idx_r);
+            U::update(&self.inner.idx_r, p, self.local_idx_r);
 
             return Some(t);
         }
@@ -428,10 +444,18 @@ impl<T> RingBufferReader<T> {
     /// Returns `Some(T)` if an element is available, otherwise `None` when the buffer is empty.
     #[inline]
     pub(super) fn pull(&mut self) -> Option<T> {
+        let w = self.inner.idx_w.load(Ordering::Relaxed);
+        if w.0 != self.cached_idx_w.0 {
+            self.cached_idx_w = self.inner.idx_w.load(Ordering::Acquire);
+        }
         for p in Priority::ALL {
-            let res = self.pull_priority_inner(p);
-            if res.is_some() {
-                return res;
+            if !RingBuffer::<T>::is_empty(self.local_idx_r, self.cached_idx_w, p) {
+                let t = unsafe {
+                    mem::replace(self.inner.get_elem_mut(p, self.local_idx_r), MaybeUninit::uninit()).assume_init()
+                };
+                self.local_idx_r.increment(p);
+                U::update(&self.inner.idx_r, p, self.local_idx_r);
+                return Some(t);
             }
         }
         None
@@ -487,8 +511,12 @@ impl<T> RingBufferReader<T> {
     /// Returns `Some(&mut T)` when at lease one element is present, or `None` when the buffer is empty.
     #[inline]
     pub(super) fn peek_mut(&mut self) -> Option<&mut T> {
+        let w = self.inner.idx_w.load(Ordering::Relaxed);
+        if w.0 != self.cached_idx_w.0 {
+            self.cached_idx_w = self.inner.idx_w.load(Ordering::Acquire);
+        }
         for p in Priority::ALL {
-            if !self.is_empty(p) {
+            if !RingBuffer::<T>::is_empty(self.local_idx_r, self.cached_idx_w, p) {
                 let t = unsafe { self.inner.get_elem_mut(p, self.local_idx_r).assume_init_mut() };
                 return Some(t);
             }

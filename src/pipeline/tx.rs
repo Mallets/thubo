@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use async_mutex::{Mutex, MutexGuard};
 use crossbeam_utils::CachePadded;
 use thiserror::Error;
 
@@ -31,7 +30,7 @@ use crate::{
         BatchSize, CongestionControl, FragmentHeader, FragmentKind, FrameHeader, Message, MessageBody, MessageHeader,
         Priority, QoS, SeqNum,
     },
-    sync::{Notifier, Waiter, event},
+    sync::{FastMutex as Mutex, FastMutexGuard as MutexGuard, Notifier, Waiter, event},
 };
 
 // AtomicBackoff
@@ -261,6 +260,7 @@ impl StageInPrio {
         // Drop flags for fragments
         let mut drop_flag: Option<Arc<AtomicBool>> = None;
         // Whether this push booked a brand-new batch (needs a wakeup if writer is sleeping).
+        #[allow(unused_assignments)]
         let mut booked_new = false;
 
         /// Macro to acquire a batch for serialization.
@@ -523,8 +523,66 @@ struct StageIn {
 }
 
 impl StageIn {
+    /// Synchronous fast path for the overwhelmingly common case: queue is uncontended,
+    /// a non-empty batch with matching congestion control is already booked, and `msg`
+    /// fits in the remaining capacity. Avoids constructing or dropping any async future
+    /// state machine on the hot path.
+    #[inline(always)]
+    fn try_push_fast(&self, msg: &Bytes, config: &PushConfig) -> Option<Result<(), SendError>> {
+        let p = config.qos.priority();
+        let mut queue = self.priorities[p].try_lock()?;
+        let congestion_control = config.qos.congestion_control();
+        let express = config.qos.express();
+
+        let first_write_us = queue.first_write_us;
+        let mut batch = queue.ringbuf_inout_w.peek()?;
+        if batch.is_empty() || batch.qos.congestion_control() != congestion_control {
+            return None;
+        }
+
+        let codec = ThuboCodec::new();
+        let mut writer = batch.frame.writer();
+        let mark = writer.mark();
+        if codec.write(&mut writer, msg).is_err() {
+            writer.rewind(mark);
+            return None;
+        }
+
+        let f = status::flush(p);
+        let should_flush = express || (self.status.any(f) && status::any(self.status.unset(f), f));
+        if should_flush {
+            self.backoff[p].clear();
+            batch.commit();
+            drop(queue);
+            if !self.status.any(status::BACKOFF) {
+                if self.can_pull.notify().is_err() {
+                    return Some(Err(SendError::Closed));
+                }
+            }
+            return Some(Ok(()));
+        }
+
+        let payload_len = batch.frame_payload_len();
+        self.backoff[p].update(first_write_us, payload_len);
+        drop(queue);
+
+        if self.can_pull.is_closed() {
+            return Some(Err(SendError::Closed));
+        }
+        Some(Ok(()))
+    }
+
     #[inline]
     pub(crate) async fn push(&self, msg: &Bytes, config: &PushConfig) -> Result<(), SendError> {
+        if let Some(res) = self.try_push_fast(msg, config) {
+            return res;
+        }
+        self.push_slow(msg, config).await
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn push_slow(&self, msg: &Bytes, config: &PushConfig) -> Result<(), SendError> {
         // Taken lazily inside `StageInPrio::push`; only waits pay for it.
         let mut start = None;
         let p = config.qos.priority();

@@ -97,7 +97,11 @@ where
 {
     type Output = Result<(), DidntWrite>;
 
+    #[inline(always)]
     fn write(self, writer: &mut W, mut x: u64) -> Self::Output {
+        if x < 0x80 {
+            return writer.write_u8(x as u8);
+        }
         let write = move |buffer: &mut [u8]| {
             let mut len = 0;
             while (x & !0x7f_u64) != 0 {
@@ -140,8 +144,12 @@ where
 {
     type Error = DidntRead;
 
+    #[inline(always)]
     fn read(self, reader: &mut R) -> Result<u64, Self::Error> {
         let mut b = reader.read_u8()?;
+        if (b & 0x80_u8) == 0 {
+            return Ok(b as u64);
+        }
 
         let mut v = 0;
         let mut i = 0;

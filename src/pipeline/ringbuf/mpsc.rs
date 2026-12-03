@@ -13,17 +13,17 @@ pub(crate) fn ringbuffer_mpsc<T>(
     let writers: [RingBufferWriterMPSC<T>; Priority::NUM] = Priority::ALL
         .into_iter()
         .map(|priority| RingBufferWriterMPSC {
-            inner: RingBufferWriter::new(rb.clone(), update::m),
+            inner: RingBufferWriter::new(rb.clone()),
             priority,
         })
         .collect::<Vec<RingBufferWriterMPSC<T>>>()
         .try_into()
         .unwrap_or_else(|_| panic!("Priorities num do not match"));
-    (writers, RingBufferReaderMPSC(RingBufferReader::new(rb, update::s)))
+    (writers, RingBufferReaderMPSC(RingBufferReader::new(rb)))
 }
 
 pub(crate) struct RingBufferWriterMPSC<T> {
-    inner: RingBufferWriter<T>,
+    inner: RingBufferWriter<T, update::Multi>,
     priority: Priority,
 }
 
@@ -33,17 +33,18 @@ impl<T> RingBufferWriterMPSC<T> {
         self.inner.push(self.priority, t)
     }
 
-    pub(crate) fn book(&mut self, t: T) -> Result<WriterPeek<'_, T>, T> {
+    pub(crate) fn book(&mut self, t: T) -> Result<WriterPeek<'_, T, update::Multi>, T> {
         self.inner.book(self.priority, t)
     }
 
-    pub(crate) fn peek(&mut self) -> Option<WriterPeek<'_, T>> {
+    #[inline(always)]
+    pub(crate) fn peek(&mut self) -> Option<WriterPeek<'_, T, update::Multi>> {
         self.inner.peek(self.priority)
     }
 }
 
 #[repr(transparent)]
-pub(crate) struct RingBufferReaderMPSC<T>(RingBufferReader<T>);
+pub(crate) struct RingBufferReaderMPSC<T>(RingBufferReader<T, update::Single>);
 
 impl<T> RingBufferReaderMPSC<T> {
     pub(crate) fn pull(&mut self) -> Option<T> {
