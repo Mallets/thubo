@@ -260,7 +260,6 @@ impl StageInPrio {
         // Drop flags for fragments
         let mut drop_flag: Option<Arc<AtomicBool>> = None;
         // Whether this push booked a brand-new batch (needs a wakeup if writer is sleeping).
-        #[allow(unused_assignments)]
         let mut booked_new = false;
 
         /// Macro to acquire a batch for serialization.
@@ -285,7 +284,10 @@ impl StageInPrio {
                         backoff.update(first_write_us, 0);
                         batch.qos = config.qos;
                         batch.drop = drop_flag.clone();
-                        booked_new = true;
+                        #[allow(unused_assignments)]
+                        {
+                            booked_new = true;
+                        }
                         break self
                             .ringbuf_inout_w
                             .book(batch)
@@ -554,10 +556,8 @@ impl StageIn {
             self.backoff[p].clear();
             batch.commit();
             drop(queue);
-            if !self.status.any(status::BACKOFF) {
-                if self.can_pull.notify().is_err() {
-                    return Some(Err(SendError::Closed));
-                }
+            if !self.status.any(status::BACKOFF) && self.can_pull.notify().is_err() {
+                return Some(Err(SendError::Closed));
             }
             return Some(Ok(()));
         }
