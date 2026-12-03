@@ -71,6 +71,7 @@ pub(crate) fn pipeline_rx(capacity: usize) -> (PipelineRxIn, PipelineRxOut) {
         ring_buf: ring_buf_in,
         defrag: Defragmentation { block, drop },
         status: status.clone(),
+        pending_notify: false,
     };
 
     let receiver = PipelineRxOut {
@@ -212,6 +213,7 @@ pub(crate) struct PipelineRxIn {
     ring_buf: Box<(RingBufferWriterSPSC<ReadBatch>, [Waiter; Priority::NUM])>,
     defrag: Defragmentation,
     status: Arc<Status>,
+    pending_notify: bool,
 }
 
 struct Defragmentation {
@@ -226,7 +228,23 @@ pub(crate) struct PushConfig {
 }
 
 impl PipelineRxIn {
+    #[cfg(test)]
     pub(crate) async fn push(&mut self, bytes: Bytes, config: &PushConfig) -> Result<bool, SendError> {
+        let res = self.push_deferred(bytes, config).await?;
+        self.notify_recv()?;
+        Ok(res)
+    }
+
+    #[inline]
+    pub(crate) fn notify_recv(&mut self) -> Result<(), SendError> {
+        if self.pending_notify {
+            self.pending_notify = false;
+            self.can_recv.notify().map_err(|_| SendError::ChannelClosed)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn push_deferred(&mut self, bytes: Bytes, config: &PushConfig) -> Result<bool, SendError> {
         let codec = ThuboCodec::new();
 
         // Decode the message header from the batch
@@ -237,7 +255,7 @@ impl PipelineRxIn {
         };
         let qos = message.header.qos();
 
-        // Create an Chunk view of the message payload (after the header)
+        // Create a Chunk view of the message payload (after the header)
         let start = bytes.len() - reader.remaining();
 
         let mut batch = match message.body {
@@ -290,15 +308,8 @@ impl PipelineRxIn {
         let priority = batch.qos.priority();
         let congestion_control = batch.qos.congestion_control();
 
-        // Get the appropriate writer and waiter for this priority level
-        let start = LOCAL_EPOCH.elapsed();
-        let compute_timeout = |to: Duration| {
-            LOCAL_EPOCH
-                .elapsed()
-                .checked_sub(start)
-                .and_then(|elapsed| to.checked_sub(elapsed))
-                .ok_or(SendError::Timeout)
-        };
+        // Captured lazily so the non-full fast path never pays for a clock read.
+        let mut start_time: Option<Duration> = None;
 
         let writer = &mut self.ring_buf.0;
         let can_send = &self.ring_buf.1[priority];
@@ -306,6 +317,19 @@ impl PipelineRxIn {
             match writer.push(priority, batch) {
                 // Buffer is full, returned the message back
                 Some(zb) => {
+                    // Flush any deferred wakeup before blocking on space.
+                    if self.pending_notify {
+                        self.pending_notify = false;
+                        self.can_recv.notify().map_err(|_| SendError::ChannelClosed)?;
+                    }
+                    let start = *start_time.get_or_insert_with(|| LOCAL_EPOCH.elapsed());
+                    let compute_timeout = |to: Duration| {
+                        LOCAL_EPOCH
+                            .elapsed()
+                            .checked_sub(start)
+                            .and_then(|elapsed| to.checked_sub(elapsed))
+                            .ok_or(SendError::Timeout)
+                    };
                     match congestion_control {
                         CongestionControl::Block => {
                             let timeout = compute_timeout(config.timeout_block)?;
@@ -338,8 +362,7 @@ impl PipelineRxIn {
                 }
                 // Successfully pushed to buffer
                 None => {
-                    // Notify receiver that data is available
-                    self.can_recv.notify().map_err(|_| SendError::ChannelClosed)?;
+                    self.pending_notify = true;
                     break Ok(true);
                 }
             }
