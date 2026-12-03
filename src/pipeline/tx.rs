@@ -9,6 +9,7 @@ use std::{
 };
 
 use async_mutex::{Mutex, MutexGuard};
+use crossbeam_utils::CachePadded;
 use thiserror::Error;
 
 use super::{
@@ -41,19 +42,18 @@ impl AtomicBackoff {
         Self(AtomicU64::new(0))
     }
 
+    #[inline]
     fn clear(&self) {
         self.0.store(0, Ordering::Release);
     }
 
-    fn start(&self, first_write: Duration) {
+    #[inline]
+    fn update(&self, first_write_us: u64, bytes: BatchSize) {
         self.0
-            .store((first_write.as_micros() as u64) << BatchSize::BITS, Ordering::Release);
+            .store((first_write_us << BatchSize::BITS) | (bytes as u64), Ordering::Release);
     }
 
-    fn update(&self, bytes: BatchSize) {
-        self.0.fetch_or(bytes as u64, Ordering::AcqRel);
-    }
-
+    #[inline]
     fn load(&self) -> (BatchSize, Duration) {
         let value = self.0.load(Ordering::Acquire);
         let bytes = value as BatchSize;
@@ -104,8 +104,14 @@ impl WriteBatch {
         s
     }
 
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.frame.len() == Self::BATCH_LEN && self.fragment.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn frame_payload_len(&self) -> BatchSize {
+        (self.frame.len() - Self::BATCH_LEN) as BatchSize
     }
 
     pub(crate) fn len(&self) -> BatchSize {
@@ -221,6 +227,7 @@ impl SeqNumPool {
 struct StageInPrio {
     // State
     seq_num: SeqNumPool,
+    first_write_us: u64,
     // Out
     ringbuf_inout_w: RingBufferWriterMPSC<WriteBatch>,
     // Refill
@@ -253,6 +260,8 @@ impl StageInPrio {
 
         // Drop flags for fragments
         let mut drop_flag: Option<Arc<AtomicBool>> = None;
+        // Whether this push booked a brand-new batch (needs a wakeup if writer is sleeping).
+        let mut booked_new = false;
 
         /// Macro to acquire a batch for serialization.
         ///
@@ -271,9 +280,12 @@ impl StageInPrio {
 
                     if let Some(mut batch) = self.stage_refill.pull() {
                         // Initialize batch state
-                        backoff.start(LOCAL_EPOCH.elapsed());
+                        let first_write_us = LOCAL_EPOCH.elapsed().as_micros() as u64;
+                        self.first_write_us = first_write_us;
+                        backoff.update(first_write_us, 0);
                         batch.qos = config.qos;
                         batch.drop = drop_flag.clone();
+                        booked_new = true;
                         break self
                             .ringbuf_inout_w
                             .book(batch)
@@ -326,8 +338,8 @@ impl StageInPrio {
                     move_batch!();
                     return Ok(false);
                 } else {
-                    backoff.update(batch.len());
-                    return Ok(true);
+                    backoff.update(self.first_write_us, batch.frame_payload_len());
+                    return Ok(booked_new);
                 }
             }};
         }
@@ -504,10 +516,10 @@ pub(crate) struct PushConfig {
 }
 
 struct StageIn {
-    priorities: [Mutex<StageInPrio>; Priority::NUM],
-    backoff: [AtomicBackoff; Priority::NUM],
-    can_pull: Notifier,
-    status: Status,
+    priorities: [CachePadded<Mutex<StageInPrio>>; Priority::NUM],
+    backoff: [CachePadded<AtomicBackoff>; Priority::NUM],
+    can_pull: CachePadded<Notifier>,
+    status: CachePadded<Status>,
 }
 
 impl StageIn {
@@ -533,7 +545,7 @@ impl StageIn {
         };
         let flush = || {
             let f = status::flush(p);
-            status::any(self.status.unset(f), f)
+            self.status.any(f) && status::any(self.status.unset(f), f)
         };
 
         let to_notify = queue
@@ -543,6 +555,8 @@ impl StageIn {
 
         if to_notify {
             notify()?;
+        } else if self.can_pull.is_closed() {
+            return Err(SendError::Closed);
         }
 
         Ok(())
@@ -687,7 +701,8 @@ impl PipelineTxOut {
                 match self.stage_out.ringbuf_inout_r.pull_priority(p) {
                     Pull::Some(mut batch) => {
                         let cf = status::congested(batch.qos.priority());
-                        let is_congested = status::any(self.stage_in.status.unset(cf), cf);
+                        let is_congested =
+                            self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
 
                         if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
                             || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
@@ -705,12 +720,13 @@ impl PipelineTxOut {
                             self.stage_in.status.set(status::BACKOFF);
                         }
 
-                        // Exponential backoff
-                        for _ in 0..1 << backoff_num[p] {
-                            tokio::task::yield_now().await;
+                        // Exponential pause without waking other Tokio workers via repeated yield_now()
+                        for _ in 0..(1u32 << backoff_num[p].min(10)) {
+                            std::hint::spin_loop();
                         }
+                        tokio::task::yield_now().await;
 
-                        backoff_num[p] += 1;
+                        backoff_num[p] = backoff_num[p].saturating_add(1);
 
                         let (len, first_write) = self.stage_in.backoff[p].load();
 
@@ -774,7 +790,8 @@ impl PipelineTxOut {
                 match self.stage_out.ringbuf_inout_r.pull_priority(p) {
                     Pull::Some(mut batch) => {
                         let cf = status::congested(batch.qos.priority());
-                        let is_congested = status::any(self.stage_in.status.unset(cf), cf);
+                        let is_congested =
+                            self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
 
                         if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
                             || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
@@ -849,35 +866,39 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
 
     let stage_in = StageIn {
         priorities: [
-            Mutex::new(StageInPrio {
+            CachePadded::new(Mutex::new(StageInPrio {
                 seq_num: SeqNumPool::new(),
+                first_write_us: 0,
                 ringbuf_inout_w: stage_in_out_w0,
                 stage_refill: StageRefill::new(can_refill_waiter0, stage_refill_in_r0, capacity, batch_size),
-            }),
-            Mutex::new(StageInPrio {
+            })),
+            CachePadded::new(Mutex::new(StageInPrio {
                 seq_num: SeqNumPool::new(),
+                first_write_us: 0,
                 ringbuf_inout_w: stage_in_out_w1,
                 stage_refill: StageRefill::new(can_refill_waiter1, stage_refill_in_r1, capacity, batch_size),
-            }),
-            Mutex::new(StageInPrio {
+            })),
+            CachePadded::new(Mutex::new(StageInPrio {
                 seq_num: SeqNumPool::new(),
+                first_write_us: 0,
                 ringbuf_inout_w: stage_in_out_w2,
                 stage_refill: StageRefill::new(can_refill_waiter2, stage_refill_in_r2, capacity, batch_size),
-            }),
-            Mutex::new(StageInPrio {
+            })),
+            CachePadded::new(Mutex::new(StageInPrio {
                 seq_num: SeqNumPool::new(),
+                first_write_us: 0,
                 ringbuf_inout_w: stage_in_out_w3,
                 stage_refill: StageRefill::new(can_refill_waiter3, stage_refill_in_r3, capacity, batch_size),
-            }),
+            })),
         ],
         backoff: [
-            AtomicBackoff::new(),
-            AtomicBackoff::new(),
-            AtomicBackoff::new(),
-            AtomicBackoff::new(),
+            CachePadded::new(AtomicBackoff::new()),
+            CachePadded::new(AtomicBackoff::new()),
+            CachePadded::new(AtomicBackoff::new()),
+            CachePadded::new(AtomicBackoff::new()),
         ],
-        can_pull: can_pull_notifier,
-        status: Status::new(),
+        can_pull: CachePadded::new(can_pull_notifier),
+        status: CachePadded::new(Status::new()),
     };
 
     let ptxin = PipelineTxIn {

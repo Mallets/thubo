@@ -171,7 +171,7 @@ impl PipelineRxOut {
             let priority = batch.qos.priority();
 
             let cf = status::congested(priority);
-            let is_congested = status::any(self.status.unset(cf), cf);
+            let is_congested = self.status.any(cf) && status::any(self.status.unset(cf), cf);
             if is_congested && batch.qos.congestion_control() == CongestionControl::Drop {
                 let _ = ring_buf.pull();
                 let _ = can_send[priority].notify();
