@@ -26,15 +26,29 @@ impl Writer for &mut [u8] {
         Ok(len)
     }
 
+    #[inline(always)]
     fn write_exact(&mut self, bytes: &[u8]) -> Result<(), DidntWrite> {
         let len = bytes.len();
         if self.len() < len {
             return Err(DidntWrite);
         }
-        let _ = self.write(bytes);
+        let (to_write, remain) = mem::take(self).split_at_mut(len);
+        to_write.copy_from_slice(bytes);
+        *self = remain;
         Ok(())
     }
 
+    #[inline(always)]
+    fn write_u8(&mut self, byte: u8) -> Result<(), DidntWrite> {
+        let Some((first, remain)) = mem::take(self).split_first_mut() else {
+            return Err(DidntWrite);
+        };
+        *first = byte;
+        *self = remain;
+        Ok(())
+    }
+
+    #[inline(always)]
     fn remaining(&self) -> usize {
         self.len()
     }
