@@ -2,6 +2,7 @@ use core::{
     fmt,
     num::NonZeroUsize,
     ops::{Bound, Deref, RangeBounds},
+    ptr::NonNull,
 };
 use std::{any::Any, sync::Arc};
 
@@ -210,9 +211,14 @@ impl DynBuf for &'static str {
 #[derive(Clone)]
 pub struct Chunk {
     buf: Arc<dyn DynBuf>,
-    start: usize,
-    end: usize,
+    ptr: NonNull<u8>,
+    len: usize,
 }
+
+// SAFETY: `ptr..ptr+len` always points into the immutable backing buffer owned
+// by `buf: Arc<dyn DynBuf>`, which is `Send + Sync`.
+unsafe impl Send for Chunk {}
+unsafe impl Sync for Chunk {}
 
 impl Chunk {
     /// Creates a new [`Chunk`] with the specified start and end offsets.
@@ -234,8 +240,16 @@ impl Chunk {
     /// assert_eq!(buf.len(), 3);
     /// ```
     pub fn new(buf: Arc<dyn DynBuf>, start: usize, end: usize) -> Result<Chunk, Arc<dyn DynBuf>> {
-        if start <= end && end <= buf.as_slice().len() {
-            Ok(Self { buf, start, end })
+        let slice = buf.as_slice();
+        if start <= end && end <= slice.len() {
+            // SAFETY: `start <= slice.len()`, so `add(start)` stays within the allocation
+            // and is non-null (Rust slice pointers are always non-null).
+            let ptr = unsafe { NonNull::new_unchecked(slice.as_ptr().add(start) as *mut u8) };
+            Ok(Self {
+                buf,
+                ptr,
+                len: end - start,
+            })
         } else {
             Err(buf)
         }
@@ -257,31 +271,34 @@ impl Chunk {
     /// [`Chunk`] is used, as methods like [`Chunk::as_slice`] may read
     /// out-of-bounds memory or panic.
     #[must_use]
+    #[inline]
     pub unsafe fn new_unchecked(buf: Arc<dyn DynBuf>, start: usize, end: usize) -> Chunk {
-        Self { buf, start, end }
+        let ptr = unsafe { NonNull::new_unchecked(buf.as_slice().as_ptr().add(start) as *mut u8) };
+        Self {
+            buf,
+            ptr,
+            len: end - start,
+        }
     }
 
     /// Returns the length of the buffer in bytes.
+    #[inline(always)]
     pub const fn len(&self) -> usize {
-        self.end - self.start
+        self.len
     }
 
     /// Returns `true` if the buffer has a length of 0.
+    #[inline(always)]
     pub const fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.len == 0
     }
 
     /// Returns a byte slice view of the buffer.
+    #[inline(always)]
     pub fn as_slice(&self) -> &[u8] {
-        // SAFETY: The slice indices self.start..self.end are guaranteed to be valid
-        // because:
-        // 1. When constructed via `Self::new()`, bounds are validated: start <= end <= buf.len()
-        // 2. When constructed via `Self::view()`, the new indices are validated relative to the current view's range,
-        //    maintaining: 0 <= start <= end <= self.len()
-        // 3. `Self::new_unchecked()` requires the caller to uphold these invariants via unsafe contract
-        // Therefore, get_unchecked is safe as the range is always within the buffer's
-        // bounds.
-        unsafe { self.buf.as_slice().get_unchecked(self.start..self.end) }
+        // SAFETY: `self.ptr..self.ptr + self.len` is kept within the immutable backing
+        // allocation owned by `self.buf` by all constructors and `view()`.
+        unsafe { core::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     /// Attempts to downcast the underlying buffer to a concrete type reference.
@@ -343,6 +360,7 @@ impl Chunk {
     /// assert_eq!(&*sub_view, &[3]);
     /// ```
     #[must_use]
+    #[inline]
     pub fn view(&self, range: impl RangeBounds<usize>) -> Option<Self> {
         let start_delta = match range.start_bound() {
             Bound::Included(&n) => n,
@@ -352,12 +370,13 @@ impl Chunk {
         let end_delta = match range.end_bound() {
             Bound::Included(&n) => n + 1,
             Bound::Excluded(&n) => n,
-            Bound::Unbounded => self.len(),
+            Bound::Unbounded => self.len,
         };
-        (start_delta <= end_delta && end_delta <= self.len()).then_some(Chunk {
+        (start_delta <= end_delta && end_delta <= self.len).then(|| Chunk {
             buf: Arc::clone(&self.buf),
-            start: self.start + start_delta,
-            end: self.start + end_delta,
+            // SAFETY: `start_delta <= end_delta <= self.len`, so `add(start_delta)` stays in bounds.
+            ptr: unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(start_delta)) },
+            len: end_delta - start_delta,
         })
     }
 }
@@ -402,8 +421,10 @@ where
     T: DynBuf + 'static,
 {
     fn from(buf: Arc<T>) -> Self {
-        let end = buf.as_slice().len();
-        Self { buf, start: 0, end }
+        let slice = buf.as_slice();
+        let ptr = unsafe { NonNull::new_unchecked(slice.as_ptr() as *mut u8) };
+        let len = slice.len();
+        Self { buf, ptr, len }
     }
 }
 
@@ -423,52 +444,24 @@ where
 /// last snapshot.
 #[derive(Debug)]
 pub(crate) struct ChunkWriter {
-    inner: Arc<Vec<u8>>,
-    start: usize,
+    inner: Vec<u8>,
 }
 
 impl ChunkWriter {
     /// Creates a new empty `ChunkWriter`.
     pub(crate) fn new() -> Self {
-        Self {
-            inner: Arc::new(Vec::new()),
-            start: 0,
-        }
+        Self { inner: Vec::new() }
     }
 
-    /// Creates an [`Chunk`] snapshot of the data written since the last
-    /// snapshot.
-    ///
-    /// The snapshot captures all bytes from the last snapshot position to the
-    /// current write position. After creating a snapshot, the writer's
-    /// internal position is updated so subsequent snapshots will only
-    /// include newly written data.
+    /// Creates a [`Chunk`] snapshot of the data written since the last
+    /// snapshot, detaching the backing buffer so subsequent writes never
+    /// alias or invalidate previously created chunks.
     pub(crate) fn snapshot(&mut self) -> Chunk {
-        let dynbuf = Chunk {
-            buf: self.inner.clone(),
-            start: self.start,
-            end: self.inner.len(),
-        };
-        self.start = self.inner.len();
-        dynbuf
+        Chunk::from(std::mem::take(&mut self.inner))
     }
 
     fn writer(&mut self) -> &mut Vec<u8> {
-        // SAFETY: This Arc-to-mutable-reference cast is sound because of the following
-        // invariants:
-        // 1. Exclusive access: We have `&mut self`, guaranteeing no other code can access `self.inner`
-        // 2. Single ownership: The Arc was created in `new()` and never cloned to external references. When
-        //    `snapshot()` clones the Arc, it's stored in a `Chunk` that's immediately returned, but crucially, the
-        //    returned Chunk can never have mutable access back to this writer
-        // 3. Temporal guarantee: Between snapshots, we retain the only mutable pathway to the Arc's data. Snapshots
-        //    create immutable views into past data ranges [start..end], while we continue writing beyond that range
-        // 4. No aliasing: The mutable reference we return has a lifetime bound to `&mut self`, preventing it from
-        //    escaping while `self` might be accessed elsewhere
-        //
-        // This pattern is safe because while multiple Arcs may point to the Vec (via
-        // snapshots), only this ChunkWriter can mutate it, and only while
-        // holding exclusive mutable access.
-        unsafe { &mut *(Arc::as_ptr(&self.inner) as *mut Vec<u8>) }.writer()
+        self.inner.writer()
     }
 }
 
@@ -510,24 +503,27 @@ impl Reader for &mut Chunk {
     fn read(&mut self, into: &mut [u8]) -> Result<NonZeroUsize, DidntRead> {
         let mut reader = self.as_slice().reader();
         let len = reader.read(into)?;
-        // we trust `Reader` impl for `&[u8]` to not overflow the size of the slice
-        self.start += len.get();
+        // SAFETY: `Reader` impl for `&[u8]` guarantees `len.get() <= self.len`.
+        self.ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(len.get())) };
+        self.len -= len.get();
         Ok(len)
     }
 
     fn read_exact(&mut self, into: &mut [u8]) -> Result<(), DidntRead> {
         let mut reader = self.as_slice().reader();
         reader.read_exact(into)?;
-        // we trust `Reader` impl for `&[u8]` to not overflow the size of the slice
-        self.start += into.len();
+        // SAFETY: `Reader` impl for `&[u8]` guarantees `into.len() <= self.len`.
+        self.ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(into.len())) };
+        self.len -= into.len();
         Ok(())
     }
 
     fn read_u8(&mut self) -> Result<u8, DidntRead> {
         let mut reader = self.as_slice().reader();
         let res = reader.read_u8()?;
-        // we trust `Reader` impl for `&[u8]` to not overflow the size of the slice
-        self.start += 1;
+        // SAFETY: `Reader` impl for `&[u8]` guarantees `1 <= self.len`.
+        self.ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(1)) };
+        self.len -= 1;
         Ok(res)
     }
 
@@ -539,7 +535,8 @@ impl Reader for &mut Chunk {
 
     fn read_chunk(&mut self, len: usize) -> Result<Chunk, DidntRead> {
         let res = self.view(..len).ok_or(DidntRead)?;
-        self.start += len;
+        self.ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(len)) };
+        self.len -= len;
         Ok(res)
     }
 
