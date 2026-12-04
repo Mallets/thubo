@@ -70,10 +70,12 @@ enum EventCheck {
 /// Result of setting the event flag.
 #[repr(u8)]
 enum EventSet {
-    /// Flag was successfully set.
-    Ok = OK,
+    /// Flag transitioned from UNSET to OK (waiters may need waking).
+    NewlySet,
+    /// Flag was already OK (no need to wake waiters again).
+    AlreadySet,
     /// The event is in error state.
-    Err = ERR,
+    Err,
 }
 
 impl EventInner {
@@ -95,7 +97,15 @@ impl EventInner {
         if f & ERR != 0 {
             return EventSet::Err;
         }
-        EventSet::Ok
+        if f == OK {
+            return EventSet::AlreadySet;
+        }
+        EventSet::NewlySet
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        self.flag.load(Ordering::Relaxed) & ERR != 0
     }
 
     /// Marks the event as errored (all notifiers or waiters dropped).
@@ -118,15 +128,21 @@ pub(crate) struct Notifier(Arc<EventInner>);
 
 impl Notifier {
     #[inline]
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    #[inline]
     pub(crate) fn notify(&self) -> Result<(), NotifyError> {
         // Set the flag.
         match self.0.set() {
-            EventSet::Ok => {
+            EventSet::NewlySet => {
                 // Use a fenced notification so the flag store and listener check
                 // cannot be reordered (preventing Store-Buffering lost wakeups).
                 self.0.event.notify_additional(1);
                 Ok(())
             }
+            EventSet::AlreadySet => Ok(()),
             EventSet::Err => Err(NotifyError),
         }
     }
