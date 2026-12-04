@@ -1,12 +1,6 @@
-use std::{
-    fmt,
-    sync::{
-        Arc,
-        atomic::{AtomicU8, Ordering},
-    },
-};
+use std::fmt;
 
-use event_listener::{Event as EventLib, IntoNotification};
+use super::loom::{Arc, AtomicU8, Event as EventLib, Ordering};
 
 // Error types
 const WAIT_ERR_STR: &str = "No notifier available";
@@ -106,7 +100,7 @@ impl EventInner {
 
     /// Marks the event as errored (all notifiers or waiters dropped).
     fn err(&self) {
-        self.flag.store(ERR, Ordering::Release);
+        self.flag.fetch_or(ERR, Ordering::AcqRel);
         self.event.notify(1);
     }
 }
@@ -128,8 +122,9 @@ impl Notifier {
         // Set the flag.
         match self.0.set() {
             EventSet::Ok => {
-                // Only call notify_additional if there are waiters listening
-                self.0.event.notify(1.additional().relaxed());
+                // Use a fenced notification so the flag store and listener check
+                // cannot be reordered (preventing Store-Buffering lost wakeups).
+                self.0.event.notify_additional(1);
                 Ok(())
             }
             EventSet::Err => Err(NotifyError),
@@ -179,7 +174,7 @@ impl Drop for Waiter {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(thubo_loom)))]
 mod tests {
     use std::time::Duration;
 
