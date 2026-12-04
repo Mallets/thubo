@@ -10,16 +10,10 @@ use std::{
 
 use async_mutex::{Mutex, MutexGuard};
 use crossbeam_utils::CachePadded;
+use ringbuffer_spsc::{RingBufferReader, RingBufferWriter, ringbuffer};
 use thiserror::Error;
 
-use super::{
-    LOCAL_EPOCH, Status,
-    ringbuf::{
-        Pull, RingBufferReaderMPSC, RingBufferReaderSPMC, RingBufferWriterMPSC, RingBufferWriterSPMC, ringbuffer_mpsc,
-        ringbuffer_spmc,
-    },
-    status,
-};
+use super::{LOCAL_EPOCH, Status, status};
 use crate::{
     buffers::{
         BoxBuf, Bytes,
@@ -49,17 +43,27 @@ impl AtomicBackoff {
 
     #[inline]
     fn update(&self, first_write_us: u64, bytes: BatchSize) {
+        // Ensure the stored value is always non-zero while a batch is pending in `current`.
+        let ts = first_write_us.max(1);
         self.0
-            .store((first_write_us << BatchSize::BITS) | (bytes as u64), Ordering::Release);
+            .store((ts << BatchSize::BITS) | (bytes as u64), Ordering::Release);
     }
 
     #[inline]
-    fn load(&self) -> (BatchSize, Duration) {
+    fn is_pending(&self) -> bool {
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    #[inline]
+    fn load(&self) -> Option<(BatchSize, Duration)> {
         let value = self.0.load(Ordering::Acquire);
+        if value == 0 {
+            return None;
+        }
         let bytes = value as BatchSize;
         let microseconds = value >> BatchSize::BITS;
         let first_write = Duration::from_micros(microseconds);
-        (bytes, first_write)
+        Some((bytes, first_write))
     }
 }
 
@@ -102,11 +106,6 @@ impl WriteBatch {
         let mut s = WriteBatch(Box::new(inner));
         s.clear(); // Reserve space for frame length
         s
-    }
-
-    #[inline]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.frame.len() == Self::BATCH_LEN && self.fragment.is_empty()
     }
 
     #[inline]
@@ -228,30 +227,33 @@ struct StageInPrio {
     // State
     seq_num: SeqNumPool,
     first_write_us: u64,
+    // In-progress batch being filled before pushing to `ringbuf_inout_w`
+    current: Option<WriteBatch>,
     // Out
-    ringbuf_inout_w: RingBufferWriterMPSC<WriteBatch>,
+    ringbuf_inout_w: RingBufferWriter<WriteBatch>,
     // Refill
     stage_refill: StageRefill,
 }
 
 impl StageInPrio {
-    fn flush(&mut self) -> bool {
-        match self.ringbuf_inout_w.peek() {
-            Some(peek) => {
-                peek.commit();
-                true
-            }
-            None => false,
+    fn flush(&mut self, backoff: &AtomicBackoff) -> bool {
+        if let Some(batch) = self.current.take() {
+            let res = self.ringbuf_inout_w.push(batch);
+            debug_assert!(res.is_none());
+            backoff.clear();
+            true
+        } else {
+            false
         }
     }
 
-    /// Attempts to append `msg` to the currently booked non-empty batch if its
+    /// Attempts to append `msg` to the currently pending non-empty batch if its
     /// congestion control matches.
     ///
     /// Returns:
     /// - `Some(true)` if the message was appended and the batch was committed (needs notify)
-    /// - `Some(false)` if the message was appended and remains booked
-    /// - `None` if no matching non-empty batch is booked or `msg` does not fit
+    /// - `Some(false)` if the message was appended and remains pending
+    /// - `None` if no matching non-empty batch is pending or `msg` does not fit
     #[inline(always)]
     fn try_append(
         &mut self,
@@ -261,8 +263,8 @@ impl StageInPrio {
         flush: impl FnOnce() -> bool,
     ) -> Option<bool> {
         let first_write_us = self.first_write_us;
-        let mut batch = self.ringbuf_inout_w.peek()?;
-        if batch.is_empty() || batch.qos.congestion_control() != config.qos.congestion_control() {
+        let batch = self.current.as_mut()?;
+        if batch.qos.congestion_control() != config.qos.congestion_control() {
             return None;
         }
 
@@ -275,8 +277,10 @@ impl StageInPrio {
         }
 
         if config.qos.express() || flush() {
+            let batch = self.current.take().unwrap();
+            let res = self.ringbuf_inout_w.push(batch);
+            debug_assert!(res.is_none());
             backoff.clear();
-            batch.commit();
             Some(true)
         } else {
             backoff.update(first_write_us, batch.frame_payload_len());
@@ -308,32 +312,19 @@ impl StageInPrio {
             return Ok(false);
         }
 
-        /// Macro to acquire a batch for serialization.
-        ///
-        /// This macro attempts to:
-        /// 1. Take the existing batch from the guard if available
-        /// 2. Otherwise, pull a new batch from the refill stage
-        /// 3. If no batch is available, wait with timeout and retry
-        ///
-        /// Returns a `Batch` batch or propagates `SendError::Timeout`.
-        macro_rules! batch_or_return {
+        // Flush any existing batch that was full or had different congestion control.
+        if self.flush(backoff) {
+            notify()?;
+        }
+
+        /// Macro to pull a fresh empty batch from the refill stage (waiting if empty).
+        macro_rules! pull_fresh_batch {
             () => {
                 loop {
-                    if let Some(batch) = self.ringbuf_inout_w.peek() {
-                        break batch;
-                    }
-
                     if let Some(mut batch) = self.stage_refill.pull() {
-                        // Initialize batch state
-                        let first_write_us = LOCAL_EPOCH.elapsed().as_micros() as u64;
-                        self.first_write_us = first_write_us;
-                        backoff.update(first_write_us, 0);
                         batch.qos = config.qos;
                         batch.drop = drop_flag.clone();
-                        break self
-                            .ringbuf_inout_w
-                            .book(batch)
-                            .map_err(|_| SendError::Internal)?;
+                        break batch;
                     }
 
                     // No batch available, wait with timeout
@@ -365,23 +356,16 @@ impl StageInPrio {
             };
         }
 
-        // Acquire the current serialization batch (or wait for one to become available)
-        let mut batch = batch_or_return!();
-
-        macro_rules! move_batch {
-            () => {
-                backoff.clear();
-                batch.commit();
+        macro_rules! commit_batch {
+            ($batch:expr) => {{
+                let res = self.ringbuf_inout_w.push($batch);
+                debug_assert!(res.is_none());
                 notify()?;
-            };
+            }};
         }
 
-        // If a non-empty batch was booked, `try_append` above already determined it is
-        // full or has a different congestion control — flush it and acquire a fresh one.
-        if !batch.is_empty() {
-            move_batch!();
-            batch = batch_or_return!();
-        }
+        // Acquire a fresh serialization batch
+        let mut batch = pull_fresh_batch!();
 
         // Initialize the codec for serialization
         let codec = ThuboCodec::new();
@@ -416,10 +400,13 @@ impl StageInPrio {
             match encode() {
                 Ok(()) => {
                     if express || flush() {
-                        move_batch!();
+                        commit_batch!(batch);
                         return Ok(false);
                     } else {
-                        backoff.update(self.first_write_us, batch.frame_payload_len());
+                        let first_write_us = LOCAL_EPOCH.elapsed().as_micros() as u64;
+                        self.first_write_us = first_write_us;
+                        backoff.update(first_write_us, batch.frame_payload_len());
+                        self.current = Some(batch);
                         return Ok(true);
                     }
                 }
@@ -454,27 +441,30 @@ impl StageInPrio {
             // so the receiver can pre-allocate the reassembly buffer
             thubo.body = MessageBody::Fragment(FragmentHeader::new(FragmentKind::First, frag_id));
 
-            let mut writer: &mut BoxBuf = batch.frame.writer();
-            codec
-                .write(&mut writer, &thubo)
-                .map_err(|_| SendError::EncodingFailed)?;
-            codec
-                .write(&mut writer, msg.len())
-                .map_err(|_| SendError::EncodingFailed)?;
-
-            // Create a reader to stream message data into fragments
             let mut reader = msg.reader();
-
-            // Fill the first fragment with as much data as possible
-            reader
-                .read_chunks(writer.remaining(), |chunk| {
-                    batch.fragment.push(chunk);
-                })
-                .map_err(|_| SendError::EncodingFailed)?;
+            let encode_first = |batch: &mut WriteBatch, reader: &mut crate::buffers::BytesReader<'_>| {
+                let mut writer: &mut BoxBuf = batch.frame.writer();
+                codec
+                    .write(&mut writer, &thubo)
+                    .map_err(|_| SendError::EncodingFailed)?;
+                codec
+                    .write(&mut writer, msg.len())
+                    .map_err(|_| SendError::EncodingFailed)?;
+                reader
+                    .read_chunks(writer.remaining(), |chunk| {
+                        batch.fragment.push(chunk);
+                    })
+                    .map_err(|_| SendError::EncodingFailed)?;
+                Ok::<(), SendError>(())
+            };
+            if let Err(e) = encode_first(&mut batch, &mut reader) {
+                self.stage_refill.discard(batch);
+                return Err(e);
+            }
 
             // Commit the sequence number and send the first fragment immediately
             seq_num_gen.set(thubo.header.seq_num);
-            move_batch!();
+            commit_batch!(batch);
 
             // Generate sequence number for the next fragment
             thubo.header.seq_num = seq_num_gen.next();
@@ -482,39 +472,51 @@ impl StageInPrio {
             // Continue fragmenting until all message data has been sent
             while reader.can_read() {
                 // Acquire a batch for this fragment
-                batch = batch_or_return!();
+                batch = pull_fresh_batch!();
 
-                let mut writer: &mut BoxBuf = batch.frame.writer();
+                let encode_next =
+                    |batch: &mut WriteBatch, reader: &mut crate::buffers::BytesReader<'_>, thubo: &mut Message| {
+                        let mut writer: &mut BoxBuf = batch.frame.writer();
 
-                // Start with a More fragment (may be upgraded to Last below)
-                thubo.body = MessageBody::Fragment(FragmentHeader::new(FragmentKind::More, frag_id));
+                        // Start with a More fragment (may be upgraded to Last below)
+                        thubo.body = MessageBody::Fragment(FragmentHeader::new(FragmentKind::More, frag_id));
 
-                // Determine if this will be the last fragment by comparing available space
-                // with remaining data
-                let w_capacity = writer.remaining() - codec.w_len(&thubo);
-                let r_capacity = reader.remaining();
-                if w_capacity >= r_capacity {
-                    // All remaining data fits - this is the Last fragment
-                    thubo.body = MessageBody::Fragment(FragmentHeader::new(FragmentKind::Last, frag_id));
+                        // Determine if this will be the last fragment by comparing available space
+                        // with remaining data
+                        let header_len = codec.w_len(&*thubo);
+                        let w_capacity = writer
+                            .remaining()
+                            .checked_sub(header_len)
+                            .ok_or(SendError::EncodingFailed)?;
+                        let r_capacity = reader.remaining();
+                        if w_capacity >= r_capacity {
+                            // All remaining data fits - this is the Last fragment
+                            thubo.body = MessageBody::Fragment(FragmentHeader::new(FragmentKind::Last, frag_id));
+                        }
+
+                        // Write the fragment header (either More or Last)
+                        codec
+                            .write(&mut writer, &*thubo)
+                            .map_err(|_| SendError::EncodingFailed)?;
+
+                        // Stream message data into this fragment
+                        reader
+                            .read_chunks(r_capacity.min(w_capacity), |chunk| {
+                                batch.fragment.push(chunk);
+                            })
+                            .map_err(|_| SendError::Internal)?;
+                        Ok::<(), SendError>(())
+                    };
+                if let Err(e) = encode_next(&mut batch, &mut reader, &mut thubo) {
+                    self.stage_refill.discard(batch);
+                    return Err(e);
                 }
-
-                // Write the fragment header (either More or Last)
-                codec
-                    .write(&mut writer, &thubo)
-                    .map_err(|_| SendError::EncodingFailed)?;
-
-                // Stream message data into this fragment
-                reader
-                    .read_chunks(r_capacity.min(w_capacity), |chunk| {
-                        batch.fragment.push(chunk);
-                    })
-                    .map_err(|_| SendError::Internal)?;
 
                 // Commit the sequence number
                 seq_num_gen.set(thubo.header.seq_num);
 
                 // Send this fragment immediately to maintain ordering
-                move_batch!();
+                commit_batch!(batch);
 
                 // Generate sequence number for the next fragment (if any)
                 thubo.header.seq_num = seq_num_gen.next();
@@ -564,7 +566,7 @@ impl StageIn {
         drop(queue);
 
         if committed {
-            if !self.status.any(status::BACKOFF) && self.can_pull.notify().is_err() {
+            if self.can_pull.notify().is_err() {
                 return Some(Err(SendError::Closed));
             }
         } else if self.can_pull.is_closed() {
@@ -598,9 +600,7 @@ impl StageIn {
         };
 
         let notify = || {
-            if !self.status.any(status::BACKOFF) {
-                self.can_pull.notify().map_err(|_| SendError::Closed)?;
-            }
+            self.can_pull.notify().map_err(|_| SendError::Closed)?;
             Ok::<(), SendError>(())
         };
         let flush = || {
@@ -665,10 +665,11 @@ impl PipelineTxIn {
             in_guards.push(guard);
         }
 
-        // Wake up any blocked pullers by notifying with maximum batch size
-        for ig in in_guards.iter_mut() {
-            ig.flush();
+        // Wake up any blocked pullers by flushing all pending batches
+        for (ig, slot) in in_guards.iter_mut().zip(self.stage_in.priorities.iter()) {
+            ig.flush(&slot.backoff);
         }
+        let _ = self.stage_in.can_pull.notify();
     }
 }
 
@@ -677,7 +678,7 @@ struct StageRefill {
     /// Waiter for notifications when refilled buffers become available.
     can_refill: Waiter,
     /// Ring buffer reader for pulling recycled empty batches.
-    ringbuf_outrefill_r: RingBufferReaderSPMC<WriteBatch>,
+    ringbuf_outrefill_r: RingBufferReader<WriteBatch>,
     /// Maximum number of buffers that can be allocated
     capacity: usize,
     /// Number of buffers allocated so far (up to capacity).
@@ -689,7 +690,7 @@ struct StageRefill {
 impl StageRefill {
     fn new(
         can_refill: Waiter,
-        ringbuf_outrefill_r: RingBufferReaderSPMC<WriteBatch>,
+        ringbuf_outrefill_r: RingBufferReader<WriteBatch>,
         capacity: usize,
         batch_size: BatchSize,
     ) -> Self {
@@ -720,15 +721,20 @@ impl StageRefill {
             }),
         }
     }
+
+    /// Releases an uncommitted batch without leaking capacity from `allocated`.
+    fn discard(&mut self, _batch: WriteBatch) {
+        self.allocated -= 1;
+    }
 }
 
 // --- Out
 struct StageOut {
     // Stage in
-    ringbuf_inout_r: RingBufferReaderMPSC<WriteBatch>,
+    ringbuf_inout_r: [RingBufferReader<WriteBatch>; Priority::NUM],
     can_pull: Waiter,
     // Stage refill
-    ringbuf_outrefill_w: RingBufferWriterSPMC<WriteBatch>,
+    ringbuf_outrefill_w: [RingBufferWriter<WriteBatch>; Priority::NUM],
     can_refill: [Notifier; Priority::NUM],
 }
 
@@ -736,7 +742,8 @@ impl StageOut {
     fn refill(&mut self, mut batch: WriteBatch) {
         let priority = batch.qos.priority();
         batch.clear();
-        self.ringbuf_outrefill_w.push(priority, batch);
+        let res = self.ringbuf_outrefill_w[priority].push(batch);
+        debug_assert!(res.is_none());
         let _ = self.can_refill[priority].notify();
     }
 }
@@ -753,81 +760,75 @@ pub(crate) struct PipelineTxOut {
 impl PipelineTxOut {
     pub(crate) async fn pull(&mut self, config: &PullConfig) -> Option<WriteBatch> {
         let mut booked_len: [BatchSize; Priority::NUM] = [0; Priority::NUM];
-        let mut backoff = false;
         let mut backoff_num: [BatchSize; Priority::NUM] = [0; Priority::NUM];
 
         'outer: while !self.stage_in.status.any(status::DISABLED) {
             for p in Priority::ALL {
-                match self.stage_out.ringbuf_inout_r.pull_priority(p) {
-                    Pull::Some(mut batch) => {
-                        let cf = status::congested(batch.qos.priority());
-                        let is_congested =
-                            self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
+                if let Some(mut batch) = self.stage_out.ringbuf_inout_r[p].pull() {
+                    let cf = status::congested(batch.qos.priority());
+                    let is_congested = self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
 
-                        if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
-                            || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
-                        {
-                            self.stage_out.refill(batch);
-                            continue 'outer;
-                        }
-
-                        batch.write_len();
-                        return Some(batch);
-                    }
-                    Pull::Booked => {
-                        if !backoff {
-                            backoff = true;
-                            self.stage_in.status.set(status::BACKOFF);
-                        }
-
-                        // Exponential pause without waking other Tokio workers via repeated yield_now()
-                        for _ in 0..(1u32 << backoff_num[p].min(10)) {
-                            std::hint::spin_loop();
-                        }
-                        tokio::task::yield_now().await;
-
-                        backoff_num[p] = backoff_num[p].saturating_add(1);
-
-                        let (len, first_write) = self.stage_in.priorities[p].backoff.load();
-
-                        let old_len = booked_len[p];
-                        booked_len[p] = len;
-
-                        let to_pull = match len.cmp(&old_len) {
-                            cmp::Ordering::Less => {
-                                // We must have a batch in stage out
-                                continue 'outer;
-                            }
-                            cmp::Ordering::Equal => true,
-                            cmp::Ordering::Greater => false,
-                        } || {
-                            let age = LOCAL_EPOCH.elapsed().saturating_sub(first_write);
-                            let check = age > config.max_batch_age;
-                            if check {
-                                self.stage_in.status.set(status::flush(p));
-                            }
-                            check
-                        };
-
-                        if to_pull {
-                            if let Some(mut guard) = self.stage_in.priorities[p].queue.try_lock() {
-                                guard.flush();
-                            }
-                        }
-
+                    if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
+                        || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
+                    {
+                        booked_len[p] = 0;
+                        backoff_num[p] = 0;
+                        self.stage_out.refill(batch);
                         continue 'outer;
                     }
-                    Pull::None => {}
+
+                    batch.write_len();
+                    return Some(batch);
+                }
+
+                if self.stage_in.priorities[p].backoff.is_pending() {
+                    // Exponential pause without waking other Tokio workers via repeated yield_now()
+                    for _ in 0..(1u32 << backoff_num[p].min(10)) {
+                        std::hint::spin_loop();
+                    }
+                    tokio::task::yield_now().await;
+
+                    backoff_num[p] = backoff_num[p].saturating_add(1);
+
+                    let Some((len, first_write)) = self.stage_in.priorities[p].backoff.load() else {
+                        // Batch was committed to `ringbuf_inout` while we backed off.
+                        continue 'outer;
+                    };
+
+                    let old_len = booked_len[p];
+                    booked_len[p] = len;
+
+                    let to_pull = match len.cmp(&old_len) {
+                        cmp::Ordering::Less => {
+                            // We must have a batch in stage out
+                            continue 'outer;
+                        }
+                        cmp::Ordering::Equal => true,
+                        cmp::Ordering::Greater => false,
+                    } || {
+                        let age = LOCAL_EPOCH.elapsed().saturating_sub(first_write);
+                        let check = age > config.max_batch_age;
+                        if check {
+                            self.stage_in.status.set(status::flush(p));
+                        }
+                        check
+                    };
+
+                    if to_pull {
+                        if let Some(mut guard) = self.stage_in.priorities[p].queue.try_lock() {
+                            guard.flush(&self.stage_in.priorities[p].backoff);
+                        }
+                    }
+
+                    continue 'outer;
                 }
             }
 
             // Reset backoff
             booked_len = [0; Priority::NUM];
             backoff_num = [0; Priority::NUM];
-            backoff = false;
-            self.stage_in.status.unset(status::BACKOFF);
 
-            // All priorities require backoff, wait for notification
+            // All priorities are empty, wait for notification
             let res = self.stage_out.can_pull.wait().await;
             if res.is_err() {
                 break;
@@ -842,29 +843,27 @@ impl PipelineTxOut {
         self.stage_out.refill(batch);
     }
 
-    /// Pulls a batch that is ready, without waiting. It stops at the first booked
+    /// Pulls a batch that is ready, without waiting. It stops at the first pending
     /// batch, leaving it to [`PipelineTxOut::pull`] so priority order is preserved.
     pub(crate) fn try_pull(&mut self) -> Option<WriteBatch> {
         'outer: while !self.stage_in.status.any(status::DISABLED) {
             for p in Priority::ALL {
-                match self.stage_out.ringbuf_inout_r.pull_priority(p) {
-                    Pull::Some(mut batch) => {
-                        let cf = status::congested(batch.qos.priority());
-                        let is_congested =
-                            self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
+                if let Some(mut batch) = self.stage_out.ringbuf_inout_r[p].pull() {
+                    let cf = status::congested(batch.qos.priority());
+                    let is_congested = self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
 
-                        if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
-                            || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
-                        {
-                            self.stage_out.refill(batch);
-                            continue 'outer;
-                        }
-
-                        batch.write_len();
-                        return Some(batch);
+                    if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
+                        || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
+                    {
+                        self.stage_out.refill(batch);
+                        continue 'outer;
                     }
-                    Pull::Booked => return None,
-                    Pull::None => {}
+
+                    batch.write_len();
+                    return Some(batch);
+                }
+                if self.stage_in.priorities[p].backoff.is_pending() {
+                    return None;
                 }
             }
             return None;
@@ -882,14 +881,16 @@ impl PipelineTxOut {
             stage_in.push(guard);
         }
 
-        // Drain batches from each priority level
-        for si in stage_in.iter_mut() {
-            si.flush();
+        // Flush pending batches from each priority level
+        for (si, slot) in stage_in.iter_mut().zip(self.stage_in.priorities.iter()) {
+            si.flush(&slot.backoff);
         }
 
-        while let Some(mut batch) = self.stage_out.ringbuf_inout_r.pull() {
-            batch.write_len();
-            batches.push(batch);
+        for p in Priority::ALL {
+            while let Some(mut batch) = self.stage_out.ringbuf_inout_r[p].pull() {
+                batch.write_len();
+                batches.push(batch);
+            }
         }
 
         batches
@@ -898,6 +899,7 @@ impl PipelineTxOut {
 
 // All
 pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTxIn, PipelineTxOut) {
+    assert!(capacity > 0, "Capacity must be greater than 0");
     // Create event for signaling data availability to receiver
     let (can_pull_notifier, can_pull_waiter) = event::new();
 
@@ -907,22 +909,17 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
     let (can_refill_notifier2, can_refill_waiter2) = event::new();
     let (can_refill_notifier3, can_refill_waiter3) = event::new();
 
-    // Create ring buffers for each priority level (0 = highest, 7 = lowest)
-    let rb_capacity = if capacity.is_power_of_two() {
-        capacity
-    } else {
-        capacity.next_power_of_two()
-    };
-    let (writers, stage_in_out_r) = ringbuffer_mpsc(rb_capacity);
-    let [stage_in_out_w0, stage_in_out_w1, stage_in_out_w2, stage_in_out_w3] = writers;
+    // Create SPSC ring buffers for each priority level (0 = highest, 3 = lowest)
+    let rb_capacity = capacity.next_power_of_two();
+    let (stage_in_out_w0, stage_in_out_r0) = ringbuffer(rb_capacity);
+    let (stage_in_out_w1, stage_in_out_r1) = ringbuffer(rb_capacity);
+    let (stage_in_out_w2, stage_in_out_r2) = ringbuffer(rb_capacity);
+    let (stage_in_out_w3, stage_in_out_r3) = ringbuffer(rb_capacity);
 
-    let (stage_refill_in_w, readers) = ringbuffer_spmc(rb_capacity);
-    let [
-        stage_refill_in_r0,
-        stage_refill_in_r1,
-        stage_refill_in_r2,
-        stage_refill_in_r3,
-    ] = readers;
+    let (stage_refill_in_w0, stage_refill_in_r0) = ringbuffer(rb_capacity);
+    let (stage_refill_in_w1, stage_refill_in_r1) = ringbuffer(rb_capacity);
+    let (stage_refill_in_w2, stage_refill_in_r2) = ringbuffer(rb_capacity);
+    let (stage_refill_in_w3, stage_refill_in_r3) = ringbuffer(rb_capacity);
 
     let stage_in = StageIn {
         priorities: [
@@ -930,6 +927,7 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                 queue: Mutex::new(StageInPrio {
                     seq_num: SeqNumPool::new(),
                     first_write_us: 0,
+                    current: None,
                     ringbuf_inout_w: stage_in_out_w0,
                     stage_refill: StageRefill::new(can_refill_waiter0, stage_refill_in_r0, capacity, batch_size),
                 }),
@@ -939,6 +937,7 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                 queue: Mutex::new(StageInPrio {
                     seq_num: SeqNumPool::new(),
                     first_write_us: 0,
+                    current: None,
                     ringbuf_inout_w: stage_in_out_w1,
                     stage_refill: StageRefill::new(can_refill_waiter1, stage_refill_in_r1, capacity, batch_size),
                 }),
@@ -948,6 +947,7 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                 queue: Mutex::new(StageInPrio {
                     seq_num: SeqNumPool::new(),
                     first_write_us: 0,
+                    current: None,
                     ringbuf_inout_w: stage_in_out_w2,
                     stage_refill: StageRefill::new(can_refill_waiter2, stage_refill_in_r2, capacity, batch_size),
                 }),
@@ -957,6 +957,7 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                 queue: Mutex::new(StageInPrio {
                     seq_num: SeqNumPool::new(),
                     first_write_us: 0,
+                    current: None,
                     ringbuf_inout_w: stage_in_out_w3,
                     stage_refill: StageRefill::new(can_refill_waiter3, stage_refill_in_r3, capacity, batch_size),
                 }),
@@ -974,9 +975,14 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
     let ptxout = PipelineTxOut {
         stage_in: ptxin.stage_in.clone(),
         stage_out: StageOut {
-            ringbuf_inout_r: stage_in_out_r,
+            ringbuf_inout_r: [stage_in_out_r0, stage_in_out_r1, stage_in_out_r2, stage_in_out_r3],
             can_pull: can_pull_waiter,
-            ringbuf_outrefill_w: stage_refill_in_w,
+            ringbuf_outrefill_w: [
+                stage_refill_in_w0,
+                stage_refill_in_w1,
+                stage_refill_in_w2,
+                stage_refill_in_w3,
+            ],
             can_refill: [
                 can_refill_notifier0,
                 can_refill_notifier1,
@@ -1223,5 +1229,42 @@ mod tests {
 
         // Should have drained all batches
         assert!(!batches.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_encoding_failed_does_not_leak_batches() {
+        // Batch size 2 is too small to hold a fragment header (triggers EncodingFailed in Step 3).
+        let (tx_in, _tx_out) = pipeline_tx(2, 2);
+        let push_config = create_push_config(QoS::DEFAULT);
+        let msg = create_test_message(100);
+
+        // Repeat more times than `capacity`: must keep returning EncodingFailed, never Timeout.
+        for _ in 0..8 {
+            let err = timeout(TIMEOUT, tx_in.push(&msg, &push_config))
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert_eq!(err, SendError::EncodingFailed);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_disable_wakes_parked_pull() {
+        let (tx_in, mut tx_out) = pipeline_tx(CAPACITY, BATCH_SIZE);
+        let pull_config = create_pull_config();
+
+        let pull_handle = tokio::spawn(async move { tx_out.pull(&pull_config).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        tx_in.disable().await;
+
+        let res = timeout(TIMEOUT, pull_handle).await.unwrap().unwrap();
+        assert!(res.is_none());
+    }
+
+    #[test]
+    #[should_panic(expected = "Capacity must be greater than 0")]
+    fn test_zero_capacity_panics() {
+        let _ = pipeline_tx(0, BATCH_SIZE);
     }
 }
