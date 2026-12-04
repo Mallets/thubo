@@ -3,7 +3,6 @@ use std::sync::{
     atomic::{AtomicU16, Ordering},
 };
 
-pub(super) mod ringbuf;
 pub(crate) mod rx;
 pub(crate) mod tx;
 
@@ -19,7 +18,6 @@ pub(crate) mod status {
     const CONGESTED: u16 = 1 << 0;
     const FLUSH: u16 = 1 << Priority::NUM;
     pub(super) const DISABLED: u16 = FLUSH << Priority::NUM;
-    pub(super) const BACKOFF: u16 = DISABLED << 1;
 
     pub(crate) const fn congested(p: Priority) -> u16 {
         CONGESTED << p as u16

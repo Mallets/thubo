@@ -1,11 +1,9 @@
 use std::{sync::Arc, time::Duration};
 
+use ringbuffer_spsc::{RingBufferReader, RingBufferWriter, ringbuffer};
 use thiserror::Error;
 
-use super::{
-    LOCAL_EPOCH,
-    ringbuf::{RingBufferReaderSPSC, RingBufferWriterSPSC, ringbuffer_spsc},
-};
+use super::LOCAL_EPOCH;
 use crate::{
     buffers::{
         Bytes, BytesPos,
@@ -27,6 +25,7 @@ struct ReadBatch {
 }
 
 pub(crate) fn pipeline_rx(capacity: usize) -> (PipelineRxIn, PipelineRxOut) {
+    assert!(capacity > 0, "Capacity must be greater than 0");
     // Create event for signaling data availability to receiver
     let (can_recv_notifier, can_recv_waiter) = event::new();
 
@@ -37,16 +36,20 @@ pub(crate) fn pipeline_rx(capacity: usize) -> (PipelineRxIn, PipelineRxOut) {
     let (can_send_notifier2, can_send_waiter2) = event::new();
     let (can_send_notifier3, can_send_waiter3) = event::new();
 
-    // Create ring buffers for each priority level (0 = highest, 7 = lowest)
-    let (writer, reader) = ringbuffer_spsc(capacity);
+    // Create ring buffers for each priority level (0 = highest, 3 = lowest)
+    let rb_capacity = capacity.next_power_of_two();
+    let (w0, r0) = ringbuffer(rb_capacity);
+    let (w1, r1) = ringbuffer(rb_capacity);
+    let (w2, r2) = ringbuffer(rb_capacity);
+    let (w3, r3) = ringbuffer(rb_capacity);
 
     let ring_buf_in = Box::new((
-        writer,
+        [w0, w1, w2, w3],
         [can_send_waiter0, can_send_waiter1, can_send_waiter2, can_send_waiter3],
     ));
 
     let ring_buf_out = Box::new((
-        reader,
+        [r0, r1, r2, r3],
         [
             can_send_notifier0,
             can_send_notifier1,
@@ -131,7 +134,7 @@ pub enum RecvError {
 
 pub(crate) struct PipelineRxOut {
     can_recv: Waiter,
-    ring_buf: Box<(RingBufferReaderSPSC<ReadBatch>, [Notifier; Priority::NUM])>,
+    ring_buf: Box<([RingBufferReader<ReadBatch>; Priority::NUM], [Notifier; Priority::NUM])>,
     status: Arc<Status>,
 }
 
@@ -173,51 +176,54 @@ impl PipelineRxOut {
     pub(crate) fn try_pull(&mut self) -> Option<(Bytes, QoS)> {
         let (ring_buf, can_send) = self.ring_buf.as_mut();
 
-        // Inner loop: process all batches at this priority level before moving to next
-        while let Some(batch) = ring_buf.peek_mut() {
-            let priority = batch.qos.priority();
+        'outer: loop {
+            for priority in Priority::ALL {
+                // Process batches at this priority level before checking lower priorities
+                if let Some(batch) = ring_buf[priority].peek_mut() {
+                    let cf = status::congested(priority);
+                    let is_congested = self.status.any(cf) && status::any(self.status.unset(cf), cf);
+                    if is_congested && batch.qos.congestion_control() == CongestionControl::Drop {
+                        let _ = ring_buf[priority].pull();
+                        let _ = can_send[priority].notify();
+                        // Drop and re-check from highest priority
+                        continue 'outer;
+                    }
 
-            let cf = status::congested(priority);
-            let is_congested = self.status.any(cf) && status::any(self.status.unset(cf), cf);
-            if is_congested && batch.qos.congestion_control() == CongestionControl::Drop {
-                let _ = ring_buf.pull();
-                let _ = can_send[priority].notify();
-                // Drop and repull
-                continue;
-            }
+                    // We have a ReadBatch - try to deserialize the next message from it
+                    let codec = ThuboCodec::new();
+                    let mut reader = batch.bytes.reader();
 
-            // We have a ReadBatch - try to deserialize the next message from it
-            let codec = ThuboCodec::new();
-            let mut reader = batch.bytes.reader();
+                    // Seek to the position where we left off (for multi-message batches)
+                    // and check if more data is available to read
+                    if reader.seek(batch.pos) {
+                        if let Ok(t) = codec.read(&mut reader) {
+                            // Successfully deserialized a message
+                            let qos = batch.qos;
+                            // Update position so next call continues from here
+                            batch.pos = reader.mark();
+                            return Some((t, qos));
+                        }
+                    }
 
-            // Seek to the position where we left off (for multi-message batches)
-            // and check if more data is available to read
-            if reader.seek(batch.pos) {
-                if let Ok(t) = codec.read(&mut reader) {
-                    // Successfully deserialized a message
-                    let qos = batch.qos;
-                    // Update position so next call continues from here
-                    batch.pos = reader.mark();
-                    return Some((t, qos));
+                    // No more messages in this batch (or deserialization failed)
+                    // Remove it from the queue and notify sender that space is available
+                    let _ = ring_buf[priority].pull();
+                    let _ = can_send[priority].notify();
+                    // Re-check from highest priority in case a higher-priority batch arrived
+                    continue 'outer;
                 }
             }
 
-            // No more messages in this batch (or deserialization failed)
-            // Remove it from the queue and notify sender that space is available
-            let _ = ring_buf.pull();
-            let _ = can_send[priority].notify();
-            // Continue loop to check next batch at this same priority level
+            // No messages available at any priority level
+            return None;
         }
-
-        // No messages available at any priority level
-        None
     }
 }
 
 /// A ring buffer writer paired with a waiter for buffer space notifications.
 pub(crate) struct PipelineRxIn {
     can_recv: Notifier,
-    ring_buf: Box<(RingBufferWriterSPSC<ReadBatch>, [Waiter; Priority::NUM])>,
+    ring_buf: Box<([RingBufferWriter<ReadBatch>; Priority::NUM], [Waiter; Priority::NUM])>,
     defrag: Defragmentation,
     status: Arc<Status>,
 }
@@ -301,10 +307,10 @@ impl PipelineRxIn {
         // Captured lazily so the non-full fast path never pays for a clock read.
         let mut start_time: Option<Duration> = None;
 
-        let writer = &mut self.ring_buf.0;
+        let writer = &mut self.ring_buf.0[priority];
         let can_send = &self.ring_buf.1[priority];
         loop {
-            match writer.push(priority, batch) {
+            match writer.push(batch) {
                 // Buffer is full, returned the message back
                 Some(zb) => {
                     let start = *start_time.get_or_insert_with(|| LOCAL_EPOCH.elapsed());
