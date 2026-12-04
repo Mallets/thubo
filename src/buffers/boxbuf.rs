@@ -86,6 +86,7 @@ impl HasWriter for &mut BoxBuf {
 /// Unlike `Vec<u8>`, writes to `BoxBuf` can fail if the capacity is exceeded.
 /// The buffer maintains a fixed capacity and will not reallocate.
 impl Writer for &mut BoxBuf {
+    #[inline]
     fn write(&mut self, bytes: &[u8]) -> Result<NonZeroUsize, DidntWrite> {
         let mut writer = self.as_writable_slice().writer();
         let len = writer.write(bytes)?;
@@ -93,6 +94,7 @@ impl Writer for &mut BoxBuf {
         Ok(len)
     }
 
+    #[inline(always)]
     fn write_exact(&mut self, bytes: &[u8]) -> Result<(), DidntWrite> {
         let mut writer = self.as_writable_slice().writer();
         writer.write_exact(bytes)?;
@@ -100,6 +102,15 @@ impl Writer for &mut BoxBuf {
         Ok(())
     }
 
+    #[inline(always)]
+    fn write_u8(&mut self, byte: u8) -> Result<(), DidntWrite> {
+        let mut writer = self.as_writable_slice().writer();
+        writer.write_u8(byte)?;
+        self.len += 1;
+        Ok(())
+    }
+
+    #[inline(always)]
     fn remaining(&self) -> usize {
         self.capacity() - self.len()
     }

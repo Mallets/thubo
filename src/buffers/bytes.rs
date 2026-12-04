@@ -149,7 +149,10 @@ impl Bytes {
     /// ```
     #[inline(always)]
     pub fn len(&self) -> usize {
-        self.chunks.as_ref().iter().fold(0, |len, slice| len + slice.len())
+        match &self.chunks {
+            SingleOrVec::Single(chunk) => chunk.len(),
+            SingleOrVec::Vec(chunks) => chunks.iter().fold(0, |len, slice| len + slice.len()),
+        }
     }
 
     /// Returns `true` if the [`Bytes`] contains no data.
