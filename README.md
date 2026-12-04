@@ -21,49 +21,68 @@ This is especially useful for protocols prone to head-of-line blocking (e.g., TC
 
 The diagram below illustrates the TX/RX network pipeline in operation, using all 4 priority queues (*High, Medium, Low, Background*).
 
-```text
-                                                              .....
- APPLICATION SEND                                     User code   :
-┌─────────────┐  ┌────┐  ┌────────┐  ┌────┐  ┌────┐               :
-│    B1       │  │ L1 │  │ M1     │  │ H1 │  │ H2 │               :
-└──┬──────────┘  └─┬──┘  └──┬─────┘  └─┬──┘  └─┬──┘               :
-  t0              t1       t2         t3      t4                  :
-   ▼               ▼        ▼          ▼       ▼                  :
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  :
- TX PIPELINE                                 Thubo code           :
-┌──────────────────────────────────────────────────────────────┐  :
-│  Queues:                                                     │  :
-│   P0 (High):       [H1][H2]           ← t3 ← t4              │  :
-│   P1 (Medium):     [M1a, M1b]         ← t2                   │  :
-│   P2 (Low):        [L1a, L1b]         ← t1                   │  :
-│   P3 (Background): [B1a, B1b, B1c]    ← t0                   │  :
-|                                                              |  :
-│              t0     t1   t2   t3 t4                          │  :
-│  Pull Order: B1a → B1b → L1a → M1a → H1 H2 → M1b → L1b → B1c │  :
-│                                                              │  :
-│  TX Stream: [B1a][B1b][L1a][M1a][H1 H2][M1b][L1b][B1c]       │  :
-└───────────┬──────────────────────────────────────────────────┘  :
-            |                                                 .....
-            ▼ Network
-                                                              .....
- RX PIPELINE                                         Thubo code   :
-┌──────────────────────────────────────────────────────────────┐  :
-│  RX Stream: [B1a][B1b][L1a][M1a][H1 H2][M1b][L1b][B1c]       │  :
-│                                                              │  :
-│  Reassembled Messages: B1, L1, M1, H1, H2                    │  :
-│                                                              │  :
-│  Delivered by Priority: H1 → H2 → M1 → L1 → B1               │  :
-└───────────┬──────────────────────────────────────────────────┘  :
-            ▼                                                     :
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~  :
- APPLICATION RECEIVE                                  User code   :
-┌────┐ ┌────┐ ┌────────┐ ┌────┐ ┌─────────────┐                   :
-│ H1 │ │ H2 │ │ M1     │ │ L1 │ │    B1       │                   :
-└────┘ └────┘ └────────┘ └────┘ └─────────────┘                   :
-                                                              .....
+```mermaid
+flowchart TB
+    subgraph send["Application send · User code"]
+        direction LR
+        B1["B1 · t0"]
+        L1["L1 · t1"]
+        M1["M1 · t2"]
+        H1["H1 · t3"]
+        H2["H2 · t4"]
+    end
+
+    subgraph tx["TX pipeline · Thubo"]
+        subgraph queues["Priority queues · Fragmentation"]
+            high["P0 · High<br/>H1, H2"]
+            medium["P1 · Medium<br/>M1a, M1b"]
+            low["P2 · Low<br/>L1a, L1b"]
+            background["P3 · Background<br/>B1a, B1b, B1c"]
+        end
+        scheduler["Strict priority scheduling<br/>Batching"]
+        high --> scheduler
+        medium --> scheduler
+        low --> scheduler
+        background --> scheduler
+    end
+
+    B1 --> background
+    L1 --> low
+    M1 --> medium
+    H1 --> high
+    H2 --> high
+
+    network["Network"]
+    scheduler --> network
+
+    subgraph rx["RX pipeline · Thubo"]
+        reassembly["Reassemble fragments"]
+        delivery["Deliver by priority"]
+        reassembly --> delivery
+    end
+
+    network --> reassembly
+    delivery --> receive["Application receive · User code<br/>H1 → H2 → M1 → L1 → B1"]
+
+    classDef highPriority fill:#fee2e2,stroke:#b91c1c,color:#450a0a
+    classDef mediumPriority fill:#fef3c7,stroke:#b45309,color:#451a03
+    classDef lowPriority fill:#dbeafe,stroke:#1d4ed8,color:#172554
+    classDef backgroundPriority fill:#f3e8ff,stroke:#7e22ce,color:#3b0764
+    class H1,H2,high highPriority
+    class M1,medium mediumPriority
+    class L1,low lowPriority
+    class B1,background backgroundPriority
 ```
 
-See documentation for a more detailed explaination.
+In this example, the TX pipeline pulls fragments in the order below. The RX pipeline
+receives the same stream; H1 and H2 are batched together.
+
+```mermaid
+flowchart LR
+    B1a --> B1b --> L1a --> M1a --> batch["H1 + H2<br/>Single batch"] --> M1b --> L1b --> B1c
+```
+
+See the [crate documentation](https://docs.rs/thubo/latest/thubo/) for a more detailed explanation.
 
 ## Quick Start
 
