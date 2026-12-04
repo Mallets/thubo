@@ -6,35 +6,11 @@ use crate::buffers::{
 
 const VLE_LEN_MAX: usize = vle_len(u64::MAX);
 
+#[inline(always)]
 pub(crate) const fn vle_len(x: u64) -> usize {
-    const B1: u64 = u64::MAX << 7;
-    const B2: u64 = u64::MAX << (7 * 2);
-    const B3: u64 = u64::MAX << (7 * 3);
-    const B4: u64 = u64::MAX << (7 * 4);
-    const B5: u64 = u64::MAX << (7 * 5);
-    const B6: u64 = u64::MAX << (7 * 6);
-    const B7: u64 = u64::MAX << (7 * 7);
-    const B8: u64 = u64::MAX << (7 * 8);
-
-    if (x & B1) == 0 {
-        1
-    } else if (x & B2) == 0 {
-        2
-    } else if (x & B3) == 0 {
-        3
-    } else if (x & B4) == 0 {
-        4
-    } else if (x & B5) == 0 {
-        5
-    } else if (x & B6) == 0 {
-        6
-    } else if (x & B7) == 0 {
-        7
-    } else if (x & B8) == 0 {
-        8
-    } else {
-        9
-    }
+    let bits = (u64::BITS - (x | 1).leading_zeros()) as usize;
+    let len = bits.div_ceil(7);
+    if len > 9 { 9 } else { len }
 }
 
 impl LCodec<u64> for ThuboCodec {
@@ -97,39 +73,27 @@ where
 {
     type Output = Result<(), DidntWrite>;
 
+    #[inline(always)]
     fn write(self, writer: &mut W, mut x: u64) -> Self::Output {
+        if x < (1 << 7) {
+            return writer.write_u8(x as u8);
+        }
+
+        let len = self.w_len(x);
         let write = move |buffer: &mut [u8]| {
-            let mut len = 0;
-            while (x & !0x7f_u64) != 0 {
-                // SAFETY: buffer is guaranteed to be VLE_LEN long where VLE_LEN is
-                //         the maximum number of bytes a VLE can take once encoded.
-                //         I.e.: x is shifted 7 bits to the right every iteration,
-                //         the loop is at most VLE_LEN iterations.
-                unsafe {
-                    *buffer.get_unchecked_mut(len) = (x as u8) | 0x80_u8;
+            for (written, slot) in buffer.iter_mut().take(VLE_LEN_MAX - 1).enumerate() {
+                if x < 0x80 {
+                    *slot = x as u8;
+                    return written + 1;
                 }
-                len += 1;
+                *slot = (x as u8) | 0x80;
                 x >>= 7;
             }
-            // In case len == VLE_LEN then all the bits have already been written in the
-            // latest iteration. Else we haven't written all the necessary bytes
-            // yet.
-            if len != VLE_LEN_MAX {
-                // SAFETY: buffer is guaranteed to be VLE_LEN long where VLE_LEN is
-                //         the maximum number of bytes a VLE can take once encoded.
-                //         I.e.: x is shifted 7 bits to the right every iteration,
-                //         the loop is at most VLE_LEN iterations.
-                unsafe {
-                    *buffer.get_unchecked_mut(len) = x as u8;
-                }
-                len += 1;
-            }
-            // The number of written bytes
-            len
+            buffer[VLE_LEN_MAX - 1] = x as u8;
+            VLE_LEN_MAX
         };
-        // SAFETY: write algorithm guarantees than returned length is lesser than or
-        // equal to `VLE_LEN_MAX`.
-        unsafe { writer.with_slot(self.w_len(x), write)? };
+        // SAFETY: `write` writes exactly `len` bytes into `buffer`.
+        unsafe { writer.with_slot(len, write)? };
         Ok(())
     }
 }
@@ -140,19 +104,23 @@ where
 {
     type Error = DidntRead;
 
+    #[inline(always)]
     fn read(self, reader: &mut R) -> Result<u64, Self::Error> {
-        let mut b = reader.read_u8()?;
-
-        let mut v = 0;
-        let mut i = 0;
-        // 7 * VLE_LEN is beyond the maximum number of shift bits
-        while (b & 0x80_u8) != 0 && i != 7 * (VLE_LEN_MAX - 1) {
-            v |= ((b & 0x7f_u8) as u64) << i;
-            b = reader.read_u8()?;
-            i += 7;
+        let b = reader.read_u8()?;
+        if b < 0x80 {
+            return Ok(b as u64);
         }
-        v |= (b as u64) << i;
-        Ok(v)
+
+        let mut v = (b & 0x7f) as u64;
+        for shift in (7..7 * (VLE_LEN_MAX - 1)).step_by(7) {
+            let b = reader.read_u8()?;
+            if b < 0x80 {
+                return Ok(v | ((b as u64) << shift));
+            }
+            v |= ((b & 0x7f) as u64) << shift;
+        }
+        let b = reader.read_u8()?;
+        Ok(v | ((b as u64) << (7 * (VLE_LEN_MAX - 1))))
     }
 }
 
