@@ -50,14 +50,21 @@
 //! ```
 
 use std::{
+    future::poll_fn,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::Poll,
     time::Duration,
 };
 
-use tokio::{io::AsyncReadExt, select, task::JoinHandle};
+use tokio::{
+    io::{AsyncReadExt, ReadBuf},
+    select,
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -590,6 +597,37 @@ where
     }
 }
 
+/// Reads exactly `len` bytes into the uninitialized spare capacity of `buf`,
+/// avoiding zero-initializing the allocation before the kernel overwrites it.
+///
+/// Returns `Ok(0)` on premature EOF.
+async fn read_exact_uninit<R>(reader: &mut R, buf: &mut Vec<u8>, len: usize) -> std::io::Result<usize>
+where
+    R: AsyncReadExt + Unpin,
+{
+    let mut filled = 0;
+    while filled < len {
+        let n = poll_fn(|cx| {
+            let mut read_buf = ReadBuf::uninit(&mut buf.spare_capacity_mut()[..len - filled]);
+            match Pin::new(&mut *reader).poll_read(cx, &mut read_buf) {
+                Poll::Ready(Ok(())) => Poll::Ready(Ok(read_buf.filled().len())),
+                Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+                Poll::Pending => Poll::Pending,
+            }
+        })
+        .await?;
+        if n == 0 {
+            return Ok(0);
+        }
+        filled += n;
+        // SAFETY: `poll_read` initialized `n` bytes starting at `filled - n`.
+        unsafe {
+            buf.set_len(filled);
+        }
+    }
+    Ok(filled)
+}
+
 async fn read_task<R>(
     mut sender: PipelineRxIn,
     mut reader: R,
@@ -604,11 +642,11 @@ where
         let read_timeout = inner.timeout_read.load(Ordering::Relaxed);
 
         // Helper macro for reading with timeout and cancellation support
-        macro_rules! read_all {
-            ($buff:expr) => {{
+        macro_rules! read_with_timeout {
+            ($fut:expr) => {{
                 let res = select! {
                     // Try to read with timeout
-                    res = tokio::time::timeout(read_timeout, reader.read_exact($buff)) => res,
+                    res = tokio::time::timeout(read_timeout, $fut) => res,
                     // Check if shutdown was requested
                     _ = token.cancelled() => break,
                 };
@@ -622,16 +660,16 @@ where
 
         // Read the 2-byte length header (little-endian)
         let mut len = BatchSize::MIN.to_le_bytes();
-        read_all!(&mut len);
+        read_with_timeout!(reader.read_exact(&mut len));
         let len = BatchSize::from_le_bytes(len) as usize;
         if len == 0 {
             continue; // Empty batch - skip
         }
 
-        // Allocate buffer with next power of two to reduce memory fragmentation
-        let mut buf = vec![0u8; len.next_power_of_two()];
-        // Read the batch data
-        read_all!(&mut buf[..len]);
+        // Allocate uninitialized buffer with next power of two to reduce memory fragmentation
+        let mut buf = Vec::with_capacity(len.next_power_of_two());
+        // Read the batch data directly into uninitialized spare capacity
+        read_with_timeout!(read_exact_uninit(&mut reader, &mut buf, len));
 
         // Update statistics
         #[cfg(feature = "stats")]
