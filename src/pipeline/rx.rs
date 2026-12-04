@@ -136,19 +136,26 @@ pub(crate) struct PipelineRxOut {
 }
 
 impl PipelineRxOut {
+    #[inline]
     pub(crate) async fn pull(&mut self, config: &PullConfig) -> Result<(Bytes, QoS), RecvError> {
-        loop {
-            // Try to pull a message from the priority queues (non-blocking)
-            if let Some((bytes, qos)) = self.try_pull() {
-                return Ok((bytes, qos));
-            }
+        if let Some((bytes, qos)) = self.try_pull() {
+            return Ok((bytes, qos));
+        }
+        self.pull_slow(config).await
+    }
 
+    #[cold]
+    #[inline(never)]
+    async fn pull_slow(&mut self, config: &PullConfig) -> Result<(Bytes, QoS), RecvError> {
+        loop {
             // No messages currently available - wait for notification from StageIn
             // that new data has arrived, with a timeout to detect stalled connections
             match tokio::time::timeout(config.timeout, self.can_recv.wait()).await {
                 Ok(Ok(())) => {
                     // Notified that new messages are available - retry pulling
-                    // (loop continues)
+                    if let Some((bytes, qos)) = self.try_pull() {
+                        return Ok((bytes, qos));
+                    }
                 }
                 Ok(Err(_)) => {
                     // Channel closed - sender dropped or connection lost
@@ -162,6 +169,7 @@ impl PipelineRxOut {
         }
     }
 
+    #[inline(always)]
     pub(crate) fn try_pull(&mut self) -> Option<(Bytes, QoS)> {
         let (ring_buf, can_send) = self.ring_buf.as_mut();
 
@@ -170,7 +178,7 @@ impl PipelineRxOut {
             let priority = batch.qos.priority();
 
             let cf = status::congested(priority);
-            let is_congested = status::any(self.status.unset(cf), cf);
+            let is_congested = self.status.any(cf) && status::any(self.status.unset(cf), cf);
             if is_congested && batch.qos.congestion_control() == CongestionControl::Drop {
                 let _ = ring_buf.pull();
                 let _ = can_send[priority].notify();
@@ -237,7 +245,7 @@ impl PipelineRxIn {
         };
         let qos = message.header.qos();
 
-        // Create an Chunk view of the message payload (after the header)
+        // Create a Chunk view of the message payload (after the header)
         let start = bytes.len() - reader.remaining();
 
         let mut batch = match message.body {
@@ -290,15 +298,8 @@ impl PipelineRxIn {
         let priority = batch.qos.priority();
         let congestion_control = batch.qos.congestion_control();
 
-        // Get the appropriate writer and waiter for this priority level
-        let start = LOCAL_EPOCH.elapsed();
-        let compute_timeout = |to: Duration| {
-            LOCAL_EPOCH
-                .elapsed()
-                .checked_sub(start)
-                .and_then(|elapsed| to.checked_sub(elapsed))
-                .ok_or(SendError::Timeout)
-        };
+        // Captured lazily so the non-full fast path never pays for a clock read.
+        let mut start_time: Option<Duration> = None;
 
         let writer = &mut self.ring_buf.0;
         let can_send = &self.ring_buf.1[priority];
@@ -306,6 +307,14 @@ impl PipelineRxIn {
             match writer.push(priority, batch) {
                 // Buffer is full, returned the message back
                 Some(zb) => {
+                    let start = *start_time.get_or_insert_with(|| LOCAL_EPOCH.elapsed());
+                    let compute_timeout = |to: Duration| {
+                        LOCAL_EPOCH
+                            .elapsed()
+                            .checked_sub(start)
+                            .and_then(|elapsed| to.checked_sub(elapsed))
+                            .ok_or(SendError::Timeout)
+                    };
                     match congestion_control {
                         CongestionControl::Block => {
                             let timeout = compute_timeout(config.timeout_block)?;

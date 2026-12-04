@@ -423,15 +423,33 @@ impl<T> RingBufferReader<T> {
         None
     }
 
+    #[inline]
+    fn refresh_idx_w(&mut self) {
+        let w = self.inner.idx_w.load(Ordering::Relaxed);
+        if w.0 != self.cached_idx_w.0 {
+            self.cached_idx_w = self.inner.idx_w.load(Ordering::Acquire);
+        }
+    }
+
+    #[inline]
+    fn has_cached(&self, p: Priority) -> bool {
+        self.local_idx_r.index(p) != self.cached_idx_w.index(p)
+    }
+
     /// Pull an element from the ringbuffer.
     ///
     /// Returns `Some(T)` if an element is available, otherwise `None` when the buffer is empty.
     #[inline]
     pub(super) fn pull(&mut self) -> Option<T> {
+        self.refresh_idx_w();
         for p in Priority::ALL {
-            let res = self.pull_priority_inner(p);
-            if res.is_some() {
-                return res;
+            if self.has_cached(p) {
+                let t = unsafe {
+                    mem::replace(self.inner.get_elem_mut(p, self.local_idx_r), MaybeUninit::uninit()).assume_init()
+                };
+                self.local_idx_r.increment(p);
+                (self.update)(&self.inner.idx_r, p, self.local_idx_r);
+                return Some(t);
             }
         }
         None
@@ -487,8 +505,9 @@ impl<T> RingBufferReader<T> {
     /// Returns `Some(&mut T)` when at lease one element is present, or `None` when the buffer is empty.
     #[inline]
     pub(super) fn peek_mut(&mut self) -> Option<&mut T> {
+        self.refresh_idx_w();
         for p in Priority::ALL {
-            if !self.is_empty(p) {
+            if self.has_cached(p) {
                 let t = unsafe { self.inner.get_elem_mut(p, self.local_idx_r).assume_init_mut() };
                 return Some(t);
             }
