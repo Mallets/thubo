@@ -13,7 +13,6 @@ description = "Thubo: a high-performance TX/RX network pipeline featuring strict
 stats = []
 
 [dependencies]
-async-mutex = { version = "1.4.0" }
 crossbeam-utils = { version = "0.8.21" }
 event-listener = { version = "5.4.1" }
 quanta = { version = "0.12.6" }
