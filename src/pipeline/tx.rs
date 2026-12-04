@@ -9,6 +9,7 @@ use std::{
 };
 
 use async_mutex::{Mutex, MutexGuard};
+use crossbeam_utils::CachePadded;
 use thiserror::Error;
 
 use super::{
@@ -41,19 +42,18 @@ impl AtomicBackoff {
         Self(AtomicU64::new(0))
     }
 
+    #[inline]
     fn clear(&self) {
         self.0.store(0, Ordering::Release);
     }
 
-    fn start(&self, first_write: Duration) {
+    #[inline]
+    fn update(&self, first_write_us: u64, bytes: BatchSize) {
         self.0
-            .store((first_write.as_micros() as u64) << BatchSize::BITS, Ordering::Release);
+            .store((first_write_us << BatchSize::BITS) | (bytes as u64), Ordering::Release);
     }
 
-    fn update(&self, bytes: BatchSize) {
-        self.0.fetch_or(bytes as u64, Ordering::AcqRel);
-    }
-
+    #[inline]
     fn load(&self) -> (BatchSize, Duration) {
         let value = self.0.load(Ordering::Acquire);
         let bytes = value as BatchSize;
@@ -104,8 +104,14 @@ impl WriteBatch {
         s
     }
 
+    #[inline]
     pub(crate) fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.frame.len() == Self::BATCH_LEN && self.fragment.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn frame_payload_len(&self) -> BatchSize {
+        (self.frame.len() - Self::BATCH_LEN) as BatchSize
     }
 
     pub(crate) fn len(&self) -> BatchSize {
@@ -221,6 +227,7 @@ impl SeqNumPool {
 struct StageInPrio {
     // State
     seq_num: SeqNumPool,
+    first_write_us: u64,
     // Out
     ringbuf_inout_w: RingBufferWriterMPSC<WriteBatch>,
     // Refill
@@ -235,6 +242,45 @@ impl StageInPrio {
                 true
             }
             None => false,
+        }
+    }
+
+    /// Attempts to append `msg` to the currently booked non-empty batch if its
+    /// congestion control matches.
+    ///
+    /// Returns:
+    /// - `Some(true)` if the message was appended and the batch was committed (needs notify)
+    /// - `Some(false)` if the message was appended and remains booked
+    /// - `None` if no matching non-empty batch is booked or `msg` does not fit
+    #[inline(always)]
+    fn try_append(
+        &mut self,
+        msg: &Bytes,
+        config: &PushConfig,
+        backoff: &AtomicBackoff,
+        flush: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let first_write_us = self.first_write_us;
+        let mut batch = self.ringbuf_inout_w.peek()?;
+        if batch.is_empty() || batch.qos.congestion_control() != config.qos.congestion_control() {
+            return None;
+        }
+
+        let codec = ThuboCodec::new();
+        let mut writer = batch.frame.writer();
+        let mark = writer.mark();
+        if codec.write(&mut writer, msg).is_err() {
+            writer.rewind(mark);
+            return None;
+        }
+
+        if config.qos.express() || flush() {
+            backoff.clear();
+            batch.commit();
+            Some(true)
+        } else {
+            backoff.update(first_write_us, batch.frame_payload_len());
+            Some(false)
         }
     }
 
@@ -254,6 +300,14 @@ impl StageInPrio {
         // Drop flags for fragments
         let mut drop_flag: Option<Arc<AtomicBool>> = None;
 
+        // === STEP 1: Append to existing frame (optimization) ===
+        if let Some(committed) = self.try_append(msg, config, backoff, &flush) {
+            if committed {
+                notify()?;
+            }
+            return Ok(false);
+        }
+
         /// Macro to acquire a batch for serialization.
         ///
         /// This macro attempts to:
@@ -271,7 +325,9 @@ impl StageInPrio {
 
                     if let Some(mut batch) = self.stage_refill.pull() {
                         // Initialize batch state
-                        backoff.start(LOCAL_EPOCH.elapsed());
+                        let first_write_us = LOCAL_EPOCH.elapsed().as_micros() as u64;
+                        self.first_write_us = first_write_us;
+                        backoff.update(first_write_us, 0);
                         batch.qos = config.qos;
                         batch.drop = drop_flag.clone();
                         break self
@@ -320,46 +376,15 @@ impl StageInPrio {
             };
         }
 
-        macro_rules! return_notify {
-            () => {{
-                if express || flush() {
-                    move_batch!();
-                    return Ok(false);
-                } else {
-                    backoff.update(batch.len());
-                    return Ok(true);
-                }
-            }};
+        // If a non-empty batch was booked, `try_append` above already determined it is
+        // full or has a different congestion control — flush it and acquire a fresh one.
+        if !batch.is_empty() {
+            move_batch!();
+            batch = batch_or_return!();
         }
 
         // Initialize the codec for serialization
         let codec = ThuboCodec::new();
-
-        // === STEP 1: Append to existing frame (optimization) ===
-        {
-            // Optimization: If the current batch has a frame with matching congestion control,
-            // we can append this message directly without creating a new frame header. This
-            // reduces overhead and improves batching efficiency.
-            if !batch.is_empty() {
-                if batch.qos.congestion_control() == congestion_control {
-                    // Congestion control matches - try to append message to existing frame
-                    let mut writer = batch.frame.writer();
-                    let mark = writer.mark();
-                    let mut encode = || codec.write(&mut writer, msg);
-                    match encode() {
-                        Ok(()) => return_notify!(),
-                        Err(_) => {
-                            // Batch is full, rewind the write attempt
-                            writer.rewind(mark);
-                        }
-                    }
-                }
-
-                // Batch is full or congestion control differs - flush it and get a fresh batch
-                move_batch!();
-                batch = batch_or_return!();
-            }
-        }
 
         // === STEP 2: Create new frame on fresh batch ===
         //
@@ -389,7 +414,15 @@ impl StageInPrio {
                 Ok::<(), DidntWrite>(())
             };
             match encode() {
-                Ok(()) => return_notify!(),
+                Ok(()) => {
+                    if express || flush() {
+                        move_batch!();
+                        return Ok(false);
+                    } else {
+                        backoff.update(self.first_write_us, batch.frame_payload_len());
+                        return Ok(true);
+                    }
+                }
                 Err(_) => {
                     // Even a fresh batch can't hold this message - it must be fragmented
                     writer.rewind(mark);
@@ -503,24 +536,63 @@ pub(crate) struct PushConfig {
     pub(crate) timeout_batch: Duration,
 }
 
+struct StageInPrioSlot {
+    queue: Mutex<StageInPrio>,
+    backoff: AtomicBackoff,
+}
+
 struct StageIn {
-    priorities: [Mutex<StageInPrio>; Priority::NUM],
-    backoff: [AtomicBackoff; Priority::NUM],
+    priorities: [CachePadded<StageInPrioSlot>; Priority::NUM],
+    status: CachePadded<Status>,
     can_pull: Notifier,
-    status: Status,
 }
 
 impl StageIn {
+    /// Synchronous fast path for the overwhelmingly common case: queue is uncontended,
+    /// a non-empty batch with matching congestion control is already booked, and `msg`
+    /// fits in the remaining capacity. Avoids constructing or dropping any async future
+    /// state machine on the hot path.
+    #[inline(always)]
+    fn try_push_fast(&self, msg: &Bytes, config: &PushConfig) -> Option<Result<(), SendError>> {
+        let p = config.qos.priority();
+        let slot = &self.priorities[p];
+        let mut queue = slot.queue.try_lock()?;
+        let committed = queue.try_append(msg, config, &slot.backoff, || {
+            let f = status::flush(p);
+            self.status.any(f) && status::any(self.status.unset(f), f)
+        })?;
+        drop(queue);
+
+        if committed {
+            if !self.status.any(status::BACKOFF) && self.can_pull.notify().is_err() {
+                return Some(Err(SendError::Closed));
+            }
+        } else if self.can_pull.is_closed() {
+            return Some(Err(SendError::Closed));
+        }
+        Some(Ok(()))
+    }
+
     #[inline]
     pub(crate) async fn push(&self, msg: &Bytes, config: &PushConfig) -> Result<(), SendError> {
+        if let Some(res) = self.try_push_fast(msg, config) {
+            return res;
+        }
+        self.push_slow(msg, config).await
+    }
+
+    #[cold]
+    #[inline(never)]
+    async fn push_slow(&self, msg: &Bytes, config: &PushConfig) -> Result<(), SendError> {
         // Taken lazily inside `StageInPrio::push`; only waits pay for it.
         let mut start = None;
         let p = config.qos.priority();
+        let slot = &self.priorities[p];
 
         // Lock the queue: try first to try_lock and then a lock with timeout (which is slow)
-        let mut queue = match self.priorities[p].try_lock() {
+        let mut queue = match slot.queue.try_lock() {
             Some(queue) => queue,
-            None => tokio::time::timeout(config.timeout, self.priorities[p].lock())
+            None => tokio::time::timeout(config.timeout, slot.queue.lock())
                 .await
                 .map_err(|_| SendError::Timeout)?,
         };
@@ -533,16 +605,18 @@ impl StageIn {
         };
         let flush = || {
             let f = status::flush(p);
-            status::any(self.status.unset(f), f)
+            self.status.any(f) && status::any(self.status.unset(f), f)
         };
 
         let to_notify = queue
-            .push(msg, config, &mut start, &self.backoff[p], notify, flush)
+            .push(msg, config, &mut start, &slot.backoff, notify, flush)
             .await?;
         drop(queue);
 
         if to_notify {
             notify()?;
+        } else if self.can_pull.is_closed() {
+            return Err(SendError::Closed);
         }
 
         Ok(())
@@ -587,7 +661,7 @@ impl PipelineTxIn {
         // (same order as drain())
         let mut in_guards: Vec<MutexGuard<'_, StageInPrio>> = Vec::with_capacity(Priority::NUM);
         for stage_in in self.stage_in.priorities.iter() {
-            let guard = stage_in.lock().await;
+            let guard = stage_in.queue.lock().await;
             in_guards.push(guard);
         }
 
@@ -687,7 +761,8 @@ impl PipelineTxOut {
                 match self.stage_out.ringbuf_inout_r.pull_priority(p) {
                     Pull::Some(mut batch) => {
                         let cf = status::congested(batch.qos.priority());
-                        let is_congested = status::any(self.stage_in.status.unset(cf), cf);
+                        let is_congested =
+                            self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
 
                         if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
                             || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
@@ -705,14 +780,15 @@ impl PipelineTxOut {
                             self.stage_in.status.set(status::BACKOFF);
                         }
 
-                        // Exponential backoff
-                        for _ in 0..1 << backoff_num[p] {
-                            tokio::task::yield_now().await;
+                        // Exponential pause without waking other Tokio workers via repeated yield_now()
+                        for _ in 0..(1u32 << backoff_num[p].min(10)) {
+                            std::hint::spin_loop();
                         }
+                        tokio::task::yield_now().await;
 
-                        backoff_num[p] += 1;
+                        backoff_num[p] = backoff_num[p].saturating_add(1);
 
-                        let (len, first_write) = self.stage_in.backoff[p].load();
+                        let (len, first_write) = self.stage_in.priorities[p].backoff.load();
 
                         let old_len = booked_len[p];
                         booked_len[p] = len;
@@ -734,7 +810,7 @@ impl PipelineTxOut {
                         };
 
                         if to_pull {
-                            if let Some(mut guard) = self.stage_in.priorities[p].try_lock() {
+                            if let Some(mut guard) = self.stage_in.priorities[p].queue.try_lock() {
                                 guard.flush();
                             }
                         }
@@ -774,7 +850,8 @@ impl PipelineTxOut {
                 match self.stage_out.ringbuf_inout_r.pull_priority(p) {
                     Pull::Some(mut batch) => {
                         let cf = status::congested(batch.qos.priority());
-                        let is_congested = status::any(self.stage_in.status.unset(cf), cf);
+                        let is_congested =
+                            self.stage_in.status.any(cf) && status::any(self.stage_in.status.unset(cf), cf);
 
                         if (is_congested && batch.qos.congestion_control() == CongestionControl::Drop)
                             || batch.drop.as_ref().is_some_and(|df| df.load(Ordering::Relaxed))
@@ -800,8 +877,8 @@ impl PipelineTxOut {
 
         // Acquire all locks in order to avoid deadlocks (same order as disable())
         let mut stage_in = Vec::with_capacity(Priority::NUM);
-        for lock in self.stage_in.priorities.iter() {
-            let guard = lock.lock().await;
+        for slot in self.stage_in.priorities.iter() {
+            let guard = slot.queue.lock().await;
             stage_in.push(guard);
         }
 
@@ -849,35 +926,45 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
 
     let stage_in = StageIn {
         priorities: [
-            Mutex::new(StageInPrio {
-                seq_num: SeqNumPool::new(),
-                ringbuf_inout_w: stage_in_out_w0,
-                stage_refill: StageRefill::new(can_refill_waiter0, stage_refill_in_r0, capacity, batch_size),
+            CachePadded::new(StageInPrioSlot {
+                queue: Mutex::new(StageInPrio {
+                    seq_num: SeqNumPool::new(),
+                    first_write_us: 0,
+                    ringbuf_inout_w: stage_in_out_w0,
+                    stage_refill: StageRefill::new(can_refill_waiter0, stage_refill_in_r0, capacity, batch_size),
+                }),
+                backoff: AtomicBackoff::new(),
             }),
-            Mutex::new(StageInPrio {
-                seq_num: SeqNumPool::new(),
-                ringbuf_inout_w: stage_in_out_w1,
-                stage_refill: StageRefill::new(can_refill_waiter1, stage_refill_in_r1, capacity, batch_size),
+            CachePadded::new(StageInPrioSlot {
+                queue: Mutex::new(StageInPrio {
+                    seq_num: SeqNumPool::new(),
+                    first_write_us: 0,
+                    ringbuf_inout_w: stage_in_out_w1,
+                    stage_refill: StageRefill::new(can_refill_waiter1, stage_refill_in_r1, capacity, batch_size),
+                }),
+                backoff: AtomicBackoff::new(),
             }),
-            Mutex::new(StageInPrio {
-                seq_num: SeqNumPool::new(),
-                ringbuf_inout_w: stage_in_out_w2,
-                stage_refill: StageRefill::new(can_refill_waiter2, stage_refill_in_r2, capacity, batch_size),
+            CachePadded::new(StageInPrioSlot {
+                queue: Mutex::new(StageInPrio {
+                    seq_num: SeqNumPool::new(),
+                    first_write_us: 0,
+                    ringbuf_inout_w: stage_in_out_w2,
+                    stage_refill: StageRefill::new(can_refill_waiter2, stage_refill_in_r2, capacity, batch_size),
+                }),
+                backoff: AtomicBackoff::new(),
             }),
-            Mutex::new(StageInPrio {
-                seq_num: SeqNumPool::new(),
-                ringbuf_inout_w: stage_in_out_w3,
-                stage_refill: StageRefill::new(can_refill_waiter3, stage_refill_in_r3, capacity, batch_size),
+            CachePadded::new(StageInPrioSlot {
+                queue: Mutex::new(StageInPrio {
+                    seq_num: SeqNumPool::new(),
+                    first_write_us: 0,
+                    ringbuf_inout_w: stage_in_out_w3,
+                    stage_refill: StageRefill::new(can_refill_waiter3, stage_refill_in_r3, capacity, batch_size),
+                }),
+                backoff: AtomicBackoff::new(),
             }),
         ],
-        backoff: [
-            AtomicBackoff::new(),
-            AtomicBackoff::new(),
-            AtomicBackoff::new(),
-            AtomicBackoff::new(),
-        ],
+        status: CachePadded::new(Status::new()),
         can_pull: can_pull_notifier,
-        status: Status::new(),
     };
 
     let ptxin = PipelineTxIn {
