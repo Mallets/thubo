@@ -8,7 +8,6 @@ use std::{
     time::Duration,
 };
 
-use async_mutex::{Mutex, MutexGuard};
 use thiserror::Error;
 
 use super::{
@@ -30,7 +29,7 @@ use crate::{
         BatchSize, CongestionControl, FragmentHeader, FragmentKind, FrameHeader, Message, MessageBody, MessageHeader,
         Priority, QoS, SeqNum,
     },
-    sync::{Notifier, Waiter, event},
+    sync::{FastMutex as Mutex, FastMutexGuard as MutexGuard, Notifier, Waiter, event},
 };
 
 // AtomicBackoff
