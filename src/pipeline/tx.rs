@@ -260,8 +260,9 @@ struct StageInPrio {
     current: Option<WriteBatch>,
     // Out
     ringbuf_inout_w: RingBufferWriter<CachePadded<WriteBatch>>,
-    // Refill
-    stage_refill: StageRefill,
+    // Refill (cold: only accessed on `push_slow` when acquiring a fresh batch;
+    // boxed so `Mutex<StageInPrio>` fits within a single 128 B cache line)
+    stage_refill: Box<StageRefill>,
 }
 
 impl StageInPrio {
@@ -1026,7 +1027,12 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                     first_write_us: 0,
                     current: None,
                     ringbuf_inout_w: stage_in_out_w0,
-                    stage_refill: StageRefill::new(can_refill_waiter0, stage_refill_in_r0, capacity, batch_size),
+                    stage_refill: Box::new(StageRefill::new(
+                        can_refill_waiter0,
+                        stage_refill_in_r0,
+                        capacity,
+                        batch_size,
+                    )),
                 }),
                 backoff: CachePadded::new(AtomicBackoff::new()),
             }),
@@ -1036,7 +1042,12 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                     first_write_us: 0,
                     current: None,
                     ringbuf_inout_w: stage_in_out_w1,
-                    stage_refill: StageRefill::new(can_refill_waiter1, stage_refill_in_r1, capacity, batch_size),
+                    stage_refill: Box::new(StageRefill::new(
+                        can_refill_waiter1,
+                        stage_refill_in_r1,
+                        capacity,
+                        batch_size,
+                    )),
                 }),
                 backoff: CachePadded::new(AtomicBackoff::new()),
             }),
@@ -1046,7 +1057,12 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                     first_write_us: 0,
                     current: None,
                     ringbuf_inout_w: stage_in_out_w2,
-                    stage_refill: StageRefill::new(can_refill_waiter2, stage_refill_in_r2, capacity, batch_size),
+                    stage_refill: Box::new(StageRefill::new(
+                        can_refill_waiter2,
+                        stage_refill_in_r2,
+                        capacity,
+                        batch_size,
+                    )),
                 }),
                 backoff: CachePadded::new(AtomicBackoff::new()),
             }),
@@ -1056,7 +1072,12 @@ pub(crate) fn pipeline_tx(capacity: usize, batch_size: BatchSize) -> (PipelineTx
                     first_write_us: 0,
                     current: None,
                     ringbuf_inout_w: stage_in_out_w3,
-                    stage_refill: StageRefill::new(can_refill_waiter3, stage_refill_in_r3, capacity, batch_size),
+                    stage_refill: Box::new(StageRefill::new(
+                        can_refill_waiter3,
+                        stage_refill_in_r3,
+                        capacity,
+                        batch_size,
+                    )),
                 }),
                 backoff: CachePadded::new(AtomicBackoff::new()),
             }),
@@ -1363,6 +1384,14 @@ mod tests {
     #[should_panic(expected = "Capacity must be greater than 0")]
     fn test_zero_capacity_panics() {
         let _ = pipeline_tx(0, BATCH_SIZE);
+    }
+
+    #[test]
+    fn test_stage_in_prio_cache_line_layout() {
+        // Keep `Mutex<StageInPrio>` within one 128 B cache line so `CachePadded<StageInPrioSlot>`
+        // stays 256 B (1 line for `queue`, 1 line for `backoff`, power-of-two array stride).
+        assert!(std::mem::size_of::<Mutex<StageInPrio>>() <= 128);
+        assert!(std::mem::size_of::<CachePadded<StageInPrioSlot>>() <= 256);
     }
 
     #[tokio::test]
