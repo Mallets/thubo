@@ -25,10 +25,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     buffers::Bytes,
     collections::SingleOrVec,
-    pipeline::{
-        status,
-        tx::{PipelineTxIn, PipelineTxOut, PullConfig, PushConfig, SendError},
-    },
+    pipeline::tx::{PipelineTxIn, PipelineTxOut, PullConfig, PushConfig, SendError},
     protocol::{BatchSize, QoS},
     sync::AtomicDuration,
 };
@@ -213,7 +210,7 @@ impl Sender {
     /// # }
     /// ```
     pub fn is_congested(&self) -> bool {
-        self.inner.status().any(status::congested(self.config.qos.priority()))
+        self.inner.is_congested(self.config.qos.priority())
     }
 
     /// Checks if the sender has been closed.
@@ -274,7 +271,11 @@ impl Sender {
     where
         T: AsRef<Bytes>,
     {
-        self.inner.push(msg.as_ref(), &self.config).await
+        let msg = msg.as_ref();
+        if let Some(res) = self.inner.try_push(msg, &self.config) {
+            return res;
+        }
+        self.inner.push_slow(msg, &self.config).await
     }
 
     /// Gracefully shuts down the sender and associated writer task.

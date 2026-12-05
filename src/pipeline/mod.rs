@@ -16,15 +16,9 @@ pub(crate) mod status {
     use crate::Priority;
 
     const CONGESTED: u16 = 1 << 0;
-    const FLUSH: u16 = 1 << Priority::NUM;
-    pub(super) const DISABLED: u16 = FLUSH << Priority::NUM;
 
     pub(crate) const fn congested(p: Priority) -> u16 {
         CONGESTED << p as u16
-    }
-
-    pub(crate) const fn flush(p: Priority) -> u16 {
-        FLUSH << p as u16
     }
 
     pub(crate) const fn any(v: u16, f: u16) -> bool {

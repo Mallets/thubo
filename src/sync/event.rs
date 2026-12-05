@@ -1,6 +1,6 @@
 use std::fmt;
 
-use super::loom::{Arc, AtomicU8, Event as EventLib, Ordering};
+use super::loom::{Arc, AtomicU8, Event as EventLib, Ordering, fence};
 
 // Error types
 const WAIT_ERR_STR: &str = "No notifier available";
@@ -80,8 +80,24 @@ enum EventSet {
 
 impl EventInner {
     /// Checks and atomically clears the OK flag, returning the event state.
+    #[inline]
     fn check(&self) -> EventCheck {
+        // Read-only fast path: avoid an atomic RMW when already UNSET (e.g., on the
+        // second check after `event.listen()`).
+        let f = self.flag.load(Ordering::Acquire);
+        if f == UNSET {
+            return EventCheck::Unset;
+        }
+        if f & ERR != 0 {
+            return EventCheck::Err;
+        }
+
         let f = self.flag.fetch_and(!OK, Ordering::AcqRel);
+        // Pairs with the SeqCst fence in `set()` so that if `set()` observed `OK`
+        // before this `fetch_and` cleared it, the caller's subsequent re-check of
+        // external state (e.g. ringbuffer `idx_w`) is guaranteed to see the notifier's
+        // prior writes.
+        fence(Ordering::SeqCst);
         if f & ERR != 0 {
             return EventCheck::Err;
         }
@@ -92,7 +108,24 @@ impl EventInner {
     }
 
     /// Atomically sets the OK flag, returning whether the operation succeeded.
+    #[inline]
     fn set(&self) -> EventSet {
+        // Read-only fast path: when `OK` is already set (steady-state high throughput
+        // where the waiter is active and not parked), avoid an atomic RMW so `flag`
+        // remains Shared in L1 across all cores.
+        //
+        // The SeqCst fence pairs with `fetch_and(!OK, SeqCst)` in `check()` so a prior
+        // data write by the notifier cannot be reordered past this load (preventing
+        // Store-Buffering lost wakeups).
+        fence(Ordering::SeqCst);
+        let f = self.flag.load(Ordering::Relaxed);
+        if f == OK {
+            return EventSet::AlreadySet;
+        }
+        if f & ERR != 0 {
+            return EventSet::Err;
+        }
+
         let f = self.flag.fetch_or(OK, Ordering::AcqRel);
         if f & ERR != 0 {
             return EventSet::Err;
@@ -101,11 +134,6 @@ impl EventInner {
             return EventSet::AlreadySet;
         }
         EventSet::NewlySet
-    }
-
-    #[inline]
-    fn is_closed(&self) -> bool {
-        self.flag.load(Ordering::Relaxed) & ERR != 0
     }
 
     /// Marks the event as errored (all notifiers or waiters dropped).
@@ -127,11 +155,6 @@ pub(crate) fn new() -> (Notifier, Waiter) {
 pub(crate) struct Notifier(Arc<EventInner>);
 
 impl Notifier {
-    #[inline]
-    pub(crate) fn is_closed(&self) -> bool {
-        self.0.is_closed()
-    }
-
     #[inline]
     pub(crate) fn notify(&self) -> Result<(), NotifyError> {
         // Set the flag.

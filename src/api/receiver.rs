@@ -329,7 +329,10 @@ impl Receiver {
     /// # }
     /// ```
     pub async fn recv(&mut self) -> Result<(Bytes, QoS), RecvError> {
-        self.inner.pull(&self.config).await
+        if let Some(res) = self.inner.try_pull() {
+            return Ok(res);
+        }
+        self.inner.pull_slow(&self.config).await
     }
 
     /// Attempts to receive a message without blocking.
