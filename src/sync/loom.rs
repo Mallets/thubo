@@ -3,13 +3,13 @@
 #[cfg(not(thubo_loom))]
 pub(crate) use std::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU8, Ordering, fence},
 };
 
 #[cfg(thubo_loom)]
 pub(crate) use loom::sync::{
     Arc,
-    atomic::{AtomicU8, Ordering},
+    atomic::{AtomicU8, Ordering, fence},
 };
 
 #[cfg(not(thubo_loom))]

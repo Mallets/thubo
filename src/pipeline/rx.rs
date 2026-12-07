@@ -1,11 +1,16 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering, fence},
+    },
+    time::Duration,
+};
 
+use crossbeam_utils::CachePadded;
+use ringbuffer_spsc::{RingBufferReader, RingBufferWriter, ringbuffer};
 use thiserror::Error;
 
-use super::{
-    LOCAL_EPOCH,
-    ringbuf::{RingBufferReaderSPSC, RingBufferWriterSPSC, ringbuffer_spsc},
-};
+use super::LOCAL_EPOCH;
 use crate::{
     buffers::{
         Bytes, BytesPos,
@@ -24,9 +29,21 @@ struct ReadBatch {
     bytes: Bytes,
     qos: QoS,
     pos: BytesPos,
+    checked_congestion: bool,
 }
 
+type RxRingIn = (
+    [RingBufferWriter<CachePadded<ReadBatch>>; Priority::NUM],
+    [Waiter; Priority::NUM],
+);
+
+type RxRingOut = (
+    [RingBufferReader<CachePadded<ReadBatch>>; Priority::NUM],
+    [Notifier; Priority::NUM],
+);
+
 pub(crate) fn pipeline_rx(capacity: usize) -> (PipelineRxIn, PipelineRxOut) {
+    assert!(capacity > 0, "Capacity must be greater than 0");
     // Create event for signaling data availability to receiver
     let (can_recv_notifier, can_recv_waiter) = event::new();
 
@@ -37,16 +54,20 @@ pub(crate) fn pipeline_rx(capacity: usize) -> (PipelineRxIn, PipelineRxOut) {
     let (can_send_notifier2, can_send_waiter2) = event::new();
     let (can_send_notifier3, can_send_waiter3) = event::new();
 
-    // Create ring buffers for each priority level (0 = highest, 7 = lowest)
-    let (writer, reader) = ringbuffer_spsc(capacity);
+    // Create ring buffers for each priority level (0 = highest, 3 = lowest)
+    let rb_capacity = capacity.next_power_of_two();
+    let (w0, r0) = ringbuffer(rb_capacity);
+    let (w1, r1) = ringbuffer(rb_capacity);
+    let (w2, r2) = ringbuffer(rb_capacity);
+    let (w3, r3) = ringbuffer(rb_capacity);
 
     let ring_buf_in = Box::new((
-        writer,
+        [w0, w1, w2, w3],
         [can_send_waiter0, can_send_waiter1, can_send_waiter2, can_send_waiter3],
     ));
 
     let ring_buf_out = Box::new((
-        reader,
+        [r0, r1, r2, r3],
         [
             can_send_notifier0,
             can_send_notifier1,
@@ -65,18 +86,21 @@ pub(crate) fn pipeline_rx(capacity: usize) -> (PipelineRxIn, PipelineRxOut) {
     let drop = block.clone();
 
     let status = Arc::new(Status::new());
+    let active_prios = Arc::new(CachePadded::new(AtomicU8::new(0)));
 
     let sender = PipelineRxIn {
         can_recv: can_recv_notifier,
         ring_buf: ring_buf_in,
         defrag: Defragmentation { block, drop },
         status: status.clone(),
+        active_prios: active_prios.clone(),
     };
 
     let receiver = PipelineRxOut {
         can_recv: can_recv_waiter,
         ring_buf: ring_buf_out,
         status,
+        active_prios,
     };
 
     (sender, receiver)
@@ -131,11 +155,16 @@ pub enum RecvError {
 
 pub(crate) struct PipelineRxOut {
     can_recv: Waiter,
-    ring_buf: Box<(RingBufferReaderSPSC<ReadBatch>, [Notifier; Priority::NUM])>,
+    ring_buf: Box<RxRingOut>,
     status: Arc<Status>,
+    /// Bitmask of priorities with at least one batch queued in `ring_buf`.
+    /// Lets `try_pull()` jump directly to the highest active priority via a single L1 load
+    /// instead of scanning empty higher-priority ring buffers on every message.
+    active_prios: Arc<CachePadded<AtomicU8>>,
 }
 
 impl PipelineRxOut {
+    #[cfg(test)]
     #[inline]
     pub(crate) async fn pull(&mut self, config: &PullConfig) -> Result<(Bytes, QoS), RecvError> {
         if let Some((bytes, qos)) = self.try_pull() {
@@ -146,7 +175,7 @@ impl PipelineRxOut {
 
     #[cold]
     #[inline(never)]
-    async fn pull_slow(&mut self, config: &PullConfig) -> Result<(Bytes, QoS), RecvError> {
+    pub(crate) async fn pull_slow(&mut self, config: &PullConfig) -> Result<(Bytes, QoS), RecvError> {
         loop {
             // No messages currently available - wait for notification from StageIn
             // that new data has arrived, with a timeout to detect stalled connections
@@ -173,53 +202,72 @@ impl PipelineRxOut {
     pub(crate) fn try_pull(&mut self) -> Option<(Bytes, QoS)> {
         let (ring_buf, can_send) = self.ring_buf.as_mut();
 
-        // Inner loop: process all batches at this priority level before moving to next
-        while let Some(batch) = ring_buf.peek_mut() {
-            let priority = batch.qos.priority();
-
-            let cf = status::congested(priority);
-            let is_congested = self.status.any(cf) && status::any(self.status.unset(cf), cf);
-            if is_congested && batch.qos.congestion_control() == CongestionControl::Drop {
-                let _ = ring_buf.pull();
-                let _ = can_send[priority].notify();
-                // Drop and repull
-                continue;
+        'outer: loop {
+            let mask = self.active_prios.load(Ordering::Acquire);
+            if mask == 0 {
+                return None;
             }
+            let idx = mask.trailing_zeros() as usize;
+            let priority = Priority::ALL[idx];
+            let bit = 1u8 << (idx as u8);
 
-            // We have a ReadBatch - try to deserialize the next message from it
-            let codec = ThuboCodec::new();
-            let mut reader = batch.bytes.reader();
-
-            // Seek to the position where we left off (for multi-message batches)
-            // and check if more data is available to read
-            if reader.seek(batch.pos) {
-                if let Ok(t) = codec.read(&mut reader) {
-                    // Successfully deserialized a message
-                    let qos = batch.qos;
-                    // Update position so next call continues from here
-                    batch.pos = reader.mark();
-                    return Some((t, qos));
+            // Process batches at this priority level before checking lower priorities
+            if let Some(slot) = ring_buf[priority].peek_mut() {
+                let batch = &mut **slot;
+                if !batch.checked_congestion {
+                    batch.checked_congestion = true;
+                    let cf = status::congested(priority);
+                    let is_congested = self.status.any(cf) && status::any(self.status.unset(cf), cf);
+                    if is_congested && batch.qos.congestion_control() == CongestionControl::Drop {
+                        let _ = ring_buf[priority].pull();
+                        let _ = can_send[priority].notify();
+                        // Drop and re-check from highest priority
+                        continue 'outer;
+                    }
                 }
+
+                // We have a ReadBatch - try to deserialize the next message from it
+                let codec = ThuboCodec::new();
+                let mut reader = batch.bytes.reader();
+
+                // Seek to the position where we left off (for multi-message batches)
+                // and check if more data is available to read
+                if reader.seek(batch.pos) {
+                    if let Ok(t) = codec.read(&mut reader) {
+                        // Successfully deserialized a message
+                        let qos = batch.qos;
+                        // Update position so next call continues from here
+                        batch.pos = reader.mark();
+                        return Some((t, qos));
+                    }
+                }
+
+                // No more messages in this batch (or deserialization failed)
+                // Remove it from the queue and notify sender that space is available
+                let _ = ring_buf[priority].pull();
+                let _ = can_send[priority].notify();
+                // Re-check from highest priority in case a higher-priority batch arrived
+                continue 'outer;
             }
 
-            // No more messages in this batch (or deserialization failed)
-            // Remove it from the queue and notify sender that space is available
-            let _ = ring_buf.pull();
-            let _ = can_send[priority].notify();
-            // Continue loop to check next batch at this same priority level
+            // Priority ring buffer is empty: clear its active bit and re-check with a
+            // SeqCst fence so a concurrent push cannot be missed.
+            self.active_prios.fetch_and(!bit, Ordering::AcqRel);
+            fence(Ordering::SeqCst);
+            if !ring_buf[priority].is_empty() {
+                self.active_prios.fetch_or(bit, Ordering::Release);
+            }
         }
-
-        // No messages available at any priority level
-        None
     }
 }
 
 /// A ring buffer writer paired with a waiter for buffer space notifications.
 pub(crate) struct PipelineRxIn {
     can_recv: Notifier,
-    ring_buf: Box<(RingBufferWriterSPSC<ReadBatch>, [Waiter; Priority::NUM])>,
+    ring_buf: Box<RxRingIn>,
     defrag: Defragmentation,
     status: Arc<Status>,
+    active_prios: Arc<CachePadded<AtomicU8>>,
 }
 
 struct Defragmentation {
@@ -252,7 +300,12 @@ impl PipelineRxIn {
             // Complete message in a single batch
             MessageBody::Frame(_) => {
                 let pos = reader.mark();
-                ReadBatch { bytes, qos, pos }
+                CachePadded::new(ReadBatch {
+                    bytes,
+                    qos,
+                    pos,
+                    checked_congestion: false,
+                })
             }
 
             // Fragment of a larger message
@@ -285,11 +338,12 @@ impl PipelineRxIn {
                         // Add fragment to the defragmentation buffer
                         let bytes = bytes.view(start..).ok_or(SendError::InternalError)?;
                         dbuf.extend(message.header.seq_num, f.frag_id, bytes, config.frag_max_size)?;
-                        ReadBatch {
+                        CachePadded::new(ReadBatch {
                             bytes: dbuf.take(),
                             qos,
                             pos: BytesPos::zero(),
-                        }
+                            checked_congestion: false,
+                        })
                     }
                 }
             }
@@ -301,10 +355,10 @@ impl PipelineRxIn {
         // Captured lazily so the non-full fast path never pays for a clock read.
         let mut start_time: Option<Duration> = None;
 
-        let writer = &mut self.ring_buf.0;
+        let writer = &mut self.ring_buf.0[priority];
         let can_send = &self.ring_buf.1[priority];
         loop {
-            match writer.push(priority, batch) {
+            match writer.push(batch) {
                 // Buffer is full, returned the message back
                 Some(zb) => {
                     let start = *start_time.get_or_insert_with(|| LOCAL_EPOCH.elapsed());
@@ -347,6 +401,13 @@ impl PipelineRxIn {
                 }
                 // Successfully pushed to buffer
                 None => {
+                    // Mark priority active using a read-only fast path when already set;
+                    // the SeqCst fence pairs with `try_pull()` clearing the bit on empty.
+                    let bit = 1u8 << (priority as u8);
+                    fence(Ordering::SeqCst);
+                    if self.active_prios.load(Ordering::Relaxed) & bit == 0 {
+                        self.active_prios.fetch_or(bit, Ordering::Release);
+                    }
                     // Notify receiver that data is available
                     self.can_recv.notify().map_err(|_| SendError::ChannelClosed)?;
                     break Ok(true);
@@ -819,5 +880,53 @@ mod tests {
         }
         let result = rx_out.try_pull();
         assert!(result.is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_active_prios_preemption_and_drain_refill() {
+        let (mut rx_in, mut rx_out) = pipeline_rx(CAPACITY);
+        let push_config = create_push_config();
+
+        // Build a single Background frame containing two messages.
+        let qos_bg = QoS::DEFAULT.with_priority(Priority::Background);
+        let qos_hi = QoS::DEFAULT.with_priority(Priority::High);
+        let codec = ThuboCodec::new();
+        let mut buf: Vec<u8> = Vec::new();
+        let mut writer = buf.writer();
+        let msg_hdr = Message::new(
+            MessageHeader::new(qos_bg, SeqNum::new(1)),
+            MessageBody::Frame(FrameHeader::new()),
+        );
+        codec.write(&mut writer, &msg_hdr).unwrap();
+        codec.write(&mut writer, &Bytes::from(b"bg-1".to_vec())).unwrap();
+        codec.write(&mut writer, &Bytes::from(b"bg-2".to_vec())).unwrap();
+        rx_in.push(Bytes::from(buf), &push_config).await.unwrap();
+
+        // Pull first Background message (leaves bg-2 in the same batch).
+        let (m1, q1) = rx_out.try_pull().unwrap();
+        assert_eq!(q1, qos_bg);
+        assert_eq!(m1.to_chunk().as_slice(), b"bg-1");
+
+        // Now push a High priority message; it must preempt bg-2 immediately.
+        let hi_frame = encode_frame_message(b"hi-1", qos_hi, 1);
+        rx_in.push(hi_frame, &push_config).await.unwrap();
+
+        let (m2, q2) = rx_out.try_pull().unwrap();
+        assert_eq!(q2, qos_hi);
+        assert_eq!(m2.to_chunk().as_slice(), b"hi-1");
+
+        // Next pull resumes bg-2, then drains completely to empty.
+        let (m3, q3) = rx_out.try_pull().unwrap();
+        assert_eq!(q3, qos_bg);
+        assert_eq!(m3.to_chunk().as_slice(), b"bg-2");
+        assert!(rx_out.try_pull().is_none());
+
+        // Pushing again after draining to empty must re-activate the bitmask cleanly.
+        let bg3 = encode_frame_message(b"bg-3", qos_bg, 2);
+        rx_in.push(bg3, &push_config).await.unwrap();
+        let (m4, q4) = rx_out.try_pull().unwrap();
+        assert_eq!(q4, qos_bg);
+        assert_eq!(m4.to_chunk().as_slice(), b"bg-3");
+        assert!(rx_out.try_pull().is_none());
     }
 }
